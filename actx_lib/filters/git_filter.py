@@ -17,93 +17,59 @@ def _failure(cmd, result, config):
     return result.returncode
 
 
-def _branch_name():
-    result = runner.execute(["git", "symbolic-ref", "--short", "HEAD"])
-    if result.returncode != 0:
-        return None
-    return result.stdout.strip()
-
-
 def _group_status(porcelain):
-    groups = []
-    index = {}
+    groups = {}
     for line in porcelain.split("\n"):
         if not line:
             continue
-        key = line[:2].strip()
-        path = line[3:]
-        if key not in index:
-            index[key] = len(groups)
-            groups.append((key, []))
-        groups[index[key]][1].append(path)
+        if len(line) < 4 or line[2] != " " or any(c not in " MTADRCU?!" for c in line[:2]):
+            raise ValueError("unknown porcelain record")
+        # XY is a pair. A space in either column carries information.
+        groups.setdefault(line[:2], []).append(line[3:])
     return groups
 
 
 def _status(rest, config):
     if rest:
         return runner.run_passthrough(["git", "status"] + rest)
-    cmd = ["git", "status", "--porcelain=v1"]
+    # Capture branch/unborn/detached state and paths in the same snapshot.
+    cmd = ["git", "status", "--porcelain=v1", "--branch"]
     result = runner.execute(cmd)
     if result.returncode != 0:
         return _failure(cmd, result, config)
-
     try:
-        branch = _branch_name()
-        groups = _group_status(result.stdout)
-        out = []
-        if config.get("ultra_compact"):
-            if branch is not None:
-                out.append("* " + branch)
-            elif not groups:
-                out.append("no commits yet")
-            for key, paths in groups:
-                shown = paths[:200]
-                out.append("%s:%d %s" % (key, len(paths), " ".join(shown)))
-                if len(paths) > 200:
-                    out.append("  ... (%d more)" % (len(paths) - 200))
-        else:
-            if branch is not None:
-                out.append("* " + branch)
-            elif not groups:
-                out.append("no commits yet")
-            for key, paths in groups:
+        header, _, records = result.stdout.partition("\n")
+        if not header.startswith("## "):
+            raise ValueError("missing porcelain branch header")
+        groups = _group_status(records)
+        out = [header]
+        for key, paths in groups.items():
+            if config.get("ultra_compact"):
+                # Keep names with spaces and rename pairs unambiguous.
+                import json
+                out.append("%s:%d %s" % (key, len(paths), json.dumps(
+                    paths, ensure_ascii=False, separators=(",", ":"))))
+            else:
                 out.append("%s (%d):" % (key, len(paths)))
-                out.extend("  " + path for path in paths[:200])
-                if len(paths) > 200:
-                    out.append("  ... (%d more)" % (len(paths) - 200))
-        text = runner.mask_text("\n".join(out))
-        extra = 0
-        if any(len(paths) > 200 for _, paths in groups):
-            # Paths omitted: the full porcelain stays recoverable (TK-61).
-            tee_path = runner.tee_listing(cmd, result, text, config)
-            extra = len("[full output: %s]\n" % tee_path) if tee_path else 0
-        elif out:
-            print(text)
-        runner.record_compacted(cmd, result, text, "git.status", extra_bytes=extra)
-        return 0
+                out.extend("  " + path for path in paths)
+        shown = "\n".join(out) + "\n"
     except Exception:
         return runner.raw_fallback(result)
+    return runner.deliver_listing(
+        cmd, result, shown, config, strategy="git.status", internal_format=True,
+        omitted=any(len(paths) > 200 for paths in groups.values()),
+    )
 
 
 def _log(rest, config):
-    if any(arg in _LOG_PASSTHROUGH for arg in rest):
-        return runner.run_passthrough(["git", "log"] + rest)
-    rest = [arg for arg in rest if arg != "--oneline"]
-    cmd = ["git", "log", "--oneline"] + rest
+    cmd = ["git", "log"] + rest
+    if any(arg.partition("=")[0] in _LOG_PASSTHROUGH for arg in rest):
+        return runner.run_passthrough(cmd)
     result = runner.execute(cmd)
     if result.returncode != 0:
         return _failure(cmd, result, config)
-    try:
-        # --color=always output: no ANSI escapes reach the agent.
-        text = runner.mask_text(runner._strip_ansi(result.stdout or ""))
-        if text:
-            print(text, end="")
-            if not text.endswith("\n"):
-                print()
-        runner.record_raw(cmd, result, "git.log")
-        return 0
-    except Exception:
-        return runner.raw_fallback(result)
+    shown = runner._strip_ansi(result.stdout) if "\x1b" in result.stdout else None
+    return runner.deliver_listing(cmd, result, shown, config, strategy="git.log")
 
 
 def _branch(rest, config):

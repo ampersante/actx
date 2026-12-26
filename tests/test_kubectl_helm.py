@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from actx_lib import cli_families, hang_policy, rewriter, security_gate
 
@@ -362,13 +363,12 @@ class _ShimTestCase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.bin = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = self.home.name
+        self.enterContext(mock.patch.dict(os.environ, HOME=self.home.name))
         self.marker = os.path.join(self.bin.name, "shim-ran.marker")
 
     def tearDown(self):
         os.environ.pop("ACTX_BYPASS", None)
         os.environ.pop("ACTX_MARKER", None)
-        del os.environ["HOME"]
         self.bin.cleanup()
         self.home.cleanup()
 
@@ -455,6 +455,20 @@ class KubectlHelmShimE2ETests(_ShimTestCase):
         parsed = json.loads(p.stdout)
         self.assertEqual(parsed["kind"], "PodList")
         self.assertEqual(parsed["items"][0]["name"], "web-00")
+
+    def test_explicit_yaml_is_preserved_on_named_summary_routes(self):
+        data = "items:\n" + "  - name: same\n" * 5 + "  - name: final\n"
+        self.write_config({"truncate": {"max_lines": 2, "max_line_chars": 8}})
+        for argv in (
+            ["helm", "list", "--output", "yaml"],
+            ["kubectl", "events", "-o=yaml"],
+        ):
+            with self.subTest(argv=argv):
+                self.install_shim(argv[0], "import sys\nsys.stdout.write(%r)\n" % data)
+                run = self.run_actx(argv)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, data)
+                self.assertEqual(run.stderr, "")
 
     def test_kubectl_exit_code_preserved(self):
         self.install_shim(

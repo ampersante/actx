@@ -3,12 +3,13 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from actx_lib import redaction, runner
+from actx_lib import cli, redaction, runner, tracking
 
 CONFIG = {
     "tee": {"enabled": False, "mode": "failures", "dir": "~/.local/share/actx/tee"},
@@ -32,12 +33,11 @@ MULTILINE_JSON = """\
 class GenericRunJsonAutoDetectTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = self.home.name
+        self.enterContext(mock.patch.dict(os.environ, HOME=self.home.name))
         os.environ.pop("ACTX_TRACKING", None)
 
     def tearDown(self):
         os.environ.pop("ACTX_TRACKING", None)
-        del os.environ["HOME"]
         self.home.cleanup()
 
     def _run(self, result, config=CONFIG):
@@ -109,7 +109,7 @@ class GenericRunJsonAutoDetectTests(unittest.TestCase):
             subprocess.CompletedProcess(["tool", "get"], 0, text, "")
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(out, text + "\n")
+        self.assertEqual(out, text)
 
     def test_invalid_json_stays_on_line_path(self):
         text = '{"a": 1,\nbroken\n[1, 2\n'
@@ -136,7 +136,7 @@ class GenericRunJsonAutoDetectTests(unittest.TestCase):
             subprocess.CompletedProcess(["tool", "get"], 0, text, "")
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(out, text + "\n")
+        self.assertEqual(out, text)
         self.assertNotIn("full output", err)
 
     def test_scalar_leading_brace_but_invalid_is_untouched(self):
@@ -294,6 +294,124 @@ class GenericRunJsonAutoDetectTests(unittest.TestCase):
         self.assertNotIn("sk-9", record["stderr"])
         self.assertEqual(json.loads(record["stdout"])["Roles"], ["r1", "r2", "r3"])
         self.assertIn("warn", record["stderr"])
+
+
+class MachineOutputTests(unittest.TestCase):
+    NPM = (["npm", "list", "--json"], b'{\r\n  "name": "a",\r\n'
+           b'  "password": "fixture",\r\n  "dependencies": {"b": {}, "c": {}}\r\n}')
+    GO = (["go", "test", "-json", "./..."], b"\r\n".join(
+        b'{"Action":"run","i":%d,"password":"fixture"}' % index
+        for index in range(5)
+    ))
+
+    def setUp(self):
+        self.home = self.enterContext(tempfile.TemporaryDirectory())
+        self.tee_dir = os.path.join(self.home, "tee")
+        self.config = {
+            "tee": {"enabled": True, "mode": "always", "dir": self.tee_dir},
+            "truncate": {"max_lines": 2, "max_line_chars": 20},
+            "tracking": {"enabled": False},
+        }
+        self.enterContext(mock.patch.dict(os.environ, HOME=self.home))
+        self.enterContext(mock.patch.object(tracking, "_ENABLED", tracking._ENABLED))
+        self.enterContext(mock.patch.object(tracking, "_RETENTION_DAYS", tracking._RETENTION_DAYS))
+
+    def dispatch(self, args, stdout, stderr, code=3, *, cfg_loader=None):
+        cmd = args[1:] if args[0] == "run" else args
+        captured = subprocess.CompletedProcess(cmd, code, stdout, stderr)
+        out, err = io.BytesIO(), io.BytesIO()
+        with io.TextIOWrapper(out, encoding="utf-8") as out_text, \
+             io.TextIOWrapper(err, encoding="utf-8") as err_text:
+            with mock.patch.object(runner, "_spawn", return_value=captured) as spawn, \
+                 mock.patch("actx_lib.config.load", return_value=self.config,
+                            side_effect=cfg_loader), \
+                 redirect_stdout(out_text), redirect_stderr(err_text):
+                result = cli.main(["actx"] + args)
+            self.assertEqual(result, code)
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[0], cmd)
+            self.assertIs(spawn.call_args.kwargs["text"], False)
+            return out.getvalue(), err.getvalue()
+
+    def test_explicit_formats_survive_real_tee_failure_direct_and_wrapped(self):
+        blocker = os.path.join(self.home, "file")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("blocker")
+        self.config["tee"]["dir"] = os.path.join(blocker, "tee")
+        diagnostic = b"original diagnostic \xff"
+        for argv, data in (self.NPM, self.GO):
+            for wrapper in ([], ["uv", "run", "--"], ["run"], ["run", "uv", "run", "--"]):
+                with self.subTest(wrapper=wrapper, argv=argv):
+                    out, err = self.dispatch(wrapper + argv, data, diagnostic)
+                    self.assertEqual(out, data.replace(b"fixture", redaction.MASK.encode("utf-8")))
+                    self.assertTrue(err.startswith(diagnostic + b"\n[actx] tee write failed:"))
+                    self.assertIn(b"Not a directory", err)
+                    self.assertEqual(err.count(b"[actx] tee write failed:"), 1)
+                    if argv[0] == "go":
+                        self.assertEqual(
+                            [json.loads(line)["i"] for line in out.splitlines()], list(range(5)),
+                        )
+                    else:
+                        self.assertEqual(list(json.loads(out)["dependencies"]), ["b", "c"])
+
+    def test_attached_machine_options_preserve_repeated_yaml_items(self):
+        self.config["tee"]["enabled"] = False
+        data = b"items:\n- value\n- value\n"
+        for args in (["-oyaml"], ["-o", "yaml"], ["-o=yaml"], ["--output=yaml"]):
+            for command in (["helm", "list"], ["kubectl", "events"]):
+                for prefix in ([], ["run"], ["run", "uv", "run", "--"]):
+                    with self.subTest(args=args, prefix=prefix, command=command):
+                        out, _ = self.dispatch(prefix + command + args, data, b"", code=0)
+                        self.assertEqual(out, data)
+
+    def test_validated_machine_stderr_keeps_records_and_excludes_notices(self):
+        self.config["tee"]["enabled"] = False
+        argv, data = self.GO
+        def configuration():
+            print("[actx] config warning", file=sys.stderr)
+            return self.config
+
+        with mock.patch.object(runner, "_write_tee") as tee:
+            out, err = self.dispatch(argv, data, data, cfg_loader=configuration)
+        tee.assert_not_called()
+        expected = data.replace(b"fixture", redaction.MASK.encode("utf-8"))
+        self.assertEqual((out, err), (expected, expected))
+
+    def test_mask_failure_withholds_only_the_affected_machine_stream_and_copy(self):
+        mask = redaction._mask
+
+        def sometimes_raises(text):
+            if "fixture" in text:
+                raise ValueError("synthetic masking failure")
+            return mask(text)
+
+        for argv, data in (self.NPM, self.GO):
+            with self.subTest(argv=argv), mock.patch.object(
+                redaction, "_mask", side_effect=sometimes_raises,
+            ), mock.patch.object(runner, "_write_tee") as tee:
+                out, err = self.dispatch(argv, data, b"diagnostic\r\n")
+                self.assertEqual(out, b"")
+                self.assertEqual(err, b"diagnostic\r\n[actx] masking failed; stdout withheld\n")
+                good = data.replace(b"fixture", b"")
+                out, err = self.dispatch(argv, good, data)
+                # A data-bearing stderr has no independent diagnostics stream.
+                self.assertEqual((out, err), (good, b""))
+                tee.assert_not_called()
+
+    def test_damaged_machine_output_skips_summary_and_line_normalization(self):
+        self.config["tee"]["enabled"] = False
+        original = b'{\r\n  "name": "package",\r\n  "error":'
+        with mock.patch.object(runner, "_write_tee") as tee:
+            out, err = self.dispatch(["npm", "list", "--json"], original, b"warning")
+        self.assertEqual((out, err), (original, b"warning"))
+        tee.assert_not_called()
+
+    def test_mask_result_must_keep_the_number_of_ndjson_events(self):
+        argv, data = self.GO
+        with mock.patch.object(redaction, "_mask", return_value=data.splitlines()[0].decode()):
+            out, err = self.dispatch(argv, data, b"")
+        self.assertEqual((out, err), (b"", b"[actx] masking failed; stdout withheld\n"))
+        self.assertFalse(os.path.exists(self.tee_dir))
 
 
 if __name__ == "__main__":

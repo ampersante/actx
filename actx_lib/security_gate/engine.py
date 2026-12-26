@@ -1,25 +1,35 @@
-"""actx security gate - evaluation engine: chunk splitting, the per-chunk
-dispatch table (_evaluate_chunk) and the public evaluate_security entrypoint
-(TK-59 split).
-
-Body unchanged from the pre-split monolith - see tools/ast_identity_check.py.
-"""
+"""Evaluate security rules over shell operations and their input bindings."""
 
 import os
 import re
 import shlex
+from bisect import bisect_left
 from typing import NamedTuple
+
+from actx_lib.cli_families import run_prefix_split
 
 from .common import (
     SecurityDecision,
     _DECISION_ALLOW,
+    _GateTokens,
+    _confirmed_asks,
+    _record_ask,
     _RE_FORK_BOMB,
     _RE_PIPE_TO_SHELL,
     _WRAPPER_COMMANDS,
+    _strip_actx_prefix,
+    _split_shell_words,
     _unwrap_tokens,
 )
 from .t1_paths import _check_sensitive_paths
-from .t2_t3 import _check_exfiltration, _check_obfuscation_and_eval
+from .t2_t3 import (
+    _DNS_TOOLS,
+    _NETWORK_CLIENTS,
+    _check_curl_config_heredoc,
+    _check_exfiltration,
+    _check_interpreter_pipe,
+    _check_obfuscation_and_eval,
+)
 from .t4_destructive import _check_destructive_and_persistence, _check_find_exec_subcommands
 from .t5_supply import _check_supply_chain
 from .t6_git import _check_high_risk_git
@@ -63,105 +73,71 @@ def _fast_tokenize(chunk: str) -> list[str]:
                 for m in matches
             ]
     norm_chunk = _RE_NORM_ATTACHED_REDIR.sub(r" \1 ", chunk)
-    return shlex.split(norm_chunk, posix=True)
+    return _split_shell_words(norm_chunk)
 
 
-def _evaluate_chunk(chunk: str, exempt: GrammarWords | None = None) -> SecurityDecision:
-    # exempt (TK-63): the shell words of a whole single command inside the
-    # closed grammar (_closed_grammar_words); only then may T4 and T6 loosen
-    # today's verdict. None - the default, so an internal caller such as the
-    # find -exec re-evaluation - keeps today's verdict.
+def _evaluate_chunk(
+    chunk: str, exempt: GrammarWords | None = None, *,
+    rm_words: GrammarWords | None = None, exact_network: bool = False, literal_pipes: bool = False,
+    sql_argv=None,
+) -> SecurityDecision:
     exempt_words = None if exempt is None else exempt.words
-    # Fast path for simple safe commands without redirection or special symbols (<0.001ms)
     if not any(c in chunk for c in ("<", ">", "$", "`", "/", "@", "-", ".", "~", ":", "(", ")", "\"", "'")):
         words = chunk.split()
         if words and words[0] in ("true", "false", "pwd", "whoami", "date", "clear"):
             return _DECISION_ALLOW
 
-    tokens = _fast_tokenize(chunk)
-
+    tokens = _GateTokens(_fast_tokenize(chunk))
     if not tokens:
         return _DECISION_ALLOW
 
-    # 1. T4: Destructive OS mutations & Persistence (Top Priority)
-    t4 = _check_destructive_and_persistence(
-        chunk, tokens, exempt_words, None if exempt is None else exempt.globs
+    targets = rm_words if rm_words is not None else exempt
+    checks = (
+        (_check_destructive_and_persistence,
+         (chunk, tokens, targets.words if targets else None, targets.globs if targets else None)),
+        (_check_find_exec_subcommands, (tokens,)),
+        (_check_obfuscation_and_eval, (chunk, tokens)),
+        (_check_exfiltration, (chunk, tokens)),
+        (_check_sensitive_paths, (chunk, tokens)),
+        (_check_supply_chain, (chunk, tokens)),
+        (_check_action_space, (chunk, tokens)),
+        (_check_high_risk_git, (chunk, tokens, exempt_words)),
+        (_check_high_risk_cargo, (chunk, tokens, exempt_words)),
+        (_check_swiftformat, (chunk, tokens)),
+        (_check_high_risk_npm, (chunk, tokens)),
+        (_check_high_risk_tools, (chunk, tokens)),
+        (_check_gradlew, (chunk, tokens, exempt_words)),
+        (_check_sql, (chunk, tokens, exempt_words)),
     )
-    if t4:
-        return t4
-
-    # 1b. T4 (recursive): find -exec/-execdir/-ok/-okdir subcommands
-    # (TK-57 S6) - each gets the same or a stricter verdict as standalone.
-    t4_find = _check_find_exec_subcommands(tokens)
-    if t4_find:
-        return t4_find
-
-    # 2. T3: Obfuscation & Dynamic Eval
-    t3 = _check_obfuscation_and_eval(chunk, tokens)
-    if t3:
-        return t3
-
-    # 3. T2: Network Exfiltration
-    t2 = _check_exfiltration(chunk, tokens)
-    if t2:
-        return t2
-
-    # 4. T1: Sensitive File & Credential Access
-    t1 = _check_sensitive_paths(chunk, tokens)
-    if t1:
-        return t1
-
-    # 5. T5: Supply Chain & Package Insecurity
-    t5 = _check_supply_chain(chunk, tokens)
-    if t5:
-        return t5
-
-    # 6. T7: Action Space Backstop (§26a core-rules)
-    t7 = _check_action_space(chunk, tokens)
-    if t7:
-        return t7
-
-    # 7. T6: High-Risk Git Mutations (Requires 'ask')
-    t6 = _check_high_risk_git(chunk, tokens, exempt_words)
-    if t6:
-        return t6
-
-    # 8. T6: High-Risk Cargo Operations (Requires 'ask')
-    t6_cargo = _check_high_risk_cargo(chunk, tokens, exempt_words)
-    if t6_cargo:
-        return t6_cargo
-
-    # 8b. T6: swiftformat in mutating mode (N-F11; no lint/dry flag)
-    t6_swiftformat = _check_swiftformat(chunk, tokens)
-    if t6_swiftformat:
-        return t6_swiftformat
-
-    # 9. T6: High-Risk npm Registry Operations (Requires 'ask')
-    t6_npm = _check_high_risk_npm(chunk, tokens)
-    if t6_npm:
-        return t6_npm
-
-    # 10. T6: High-Risk Cloud/Infra CLI Mutations (Requires 'ask')
-    t6_tools = _check_high_risk_tools(chunk, tokens)
-    if t6_tools:
-        return t6_tools
-
-    # 10b. T6: gradlew publish-class tasks (TK-55 F5) - positional task
-    # tokens need the last-":"-segment class, not the exact-token table
-    t6_gradlew = _check_gradlew(chunk, tokens, exempt_words)
-    if t6_gradlew:
-        return t6_gradlew
-
-    # 11. T6: High-Risk SQL payloads (TK-43) - head-specific, runs after the
-    # generic verb table (SQL payloads need the classifier, not token specs)
-    t6_sql = _check_sql(chunk, tokens, exempt_words)
-    if t6_sql:
-        return t6_sql
-
-    return _DECISION_ALLOW
-
-
-# ----------------------------------------------------------------------
+    asks = []
+    error = None
+    for check, args in checks:
+        if exact_network and check is _check_exfiltration:
+            continue
+        try:
+            if literal_pipes and check is _check_obfuscation_and_eval:
+                result = check(*args, check_pipe=False)
+            elif sql_argv is not None and check is _check_sql:
+                result = check(chunk, _GateTokens(sql_argv), exempt_words)
+                if result is None:
+                    result = check(*args)
+            else:
+                result = check(*args)
+        except Exception as exc:
+            # A failed check cannot hide a deny from another check.
+            error = error or exc
+            continue
+        if result is not None:
+            if result.decision == "deny":
+                return result
+            if result.decision == "ask":
+                _record_ask(asks, result, rule=getattr(check, "__name__", result.category))
+    if error is not None:
+        if not asks:
+            raise error
+        if looks_irreversible(chunk):
+            _record_ask(asks, _gate_error(error), public_reason="The gate could not finish checking this operation.")
+    return _confirmed_asks(asks) or _DECISION_ALLOW
 # Main Public Entrypoint
 # ----------------------------------------------------------------------
 
@@ -244,58 +220,92 @@ def _unmask_literal_semicolons(text: str) -> str:
     return text.replace(_CHUNK_SEMI_SENTINEL, ";")
 
 
-def _split_into_chunks(command: str) -> list[str]:
-    """Split compound command into logical chunks while respecting quotes and lines."""
-    command = _mask_literal_semicolons(command)
-    lines = [l.strip() for l in command.splitlines() if l.strip()]
-    if len(lines) == 1 and not any(op in command for op in (";", "&&", "||", "|", "&")):
-        return [_unmask_literal_semicolons(command)]
+class _LineChunk(NamedTuple):
+    text: str
+    pos: int
+    end: int
+    exact: bool = True
+
+
+_RE_LINE_PART = re.compile(r"[^;&|]+")
+
+
+def _line_chunks(command: str) -> list[_LineChunk]:
+    """The legacy line-based checks, with exact spans where splitting preserves them."""
+    masked = (
+        _mask_literal_semicolons(command)
+        if ";" in command and any(c in command for c in ("'", '"', "\\"))
+        else command
+    )
+    lines = masked.splitlines(keepends=True)
+    if len(lines) == 1 and not any(op in masked for op in (";", "|", "&")):
+        return [_LineChunk(_unmask_literal_semicolons(masked), 0, len(command))]
 
     chunks = []
-    for line in lines:
-        if not any(op in line for op in (";", "&&", "||", "|", "&")):
-            chunks.append(line)
+    offset = 0
+    original = lines if masked is command else command.splitlines(keepends=True)
+    for line, raw in zip(lines, original, strict=True):
+        line_pos = offset
+        offset += len(raw)
+        exact = line == raw
+        if exact:
+            line_pos += len(line) - len(line.lstrip())
+        line = line.strip()
+        if not line:
             continue
-        if '"' not in line and "'" not in line and "\\" not in line and "`" not in line and "$" not in line:
-            for part in re.split(r";+|&&|\|\||\||&+", line):
-                p = part.strip()
-                if p:
-                    chunks.append(p)
+        if not any(op in line for op in (";", "|", "&")):
+            chunks.append(_LineChunk(_unmask_literal_semicolons(line), line_pos, offset, exact))
+            continue
+        if not any(c in line for c in ("'", '"', "\\", "\x60", "$")):
+            for match in _RE_LINE_PART.finditer(line):
+                part = match.group()
+                trimmed = part.strip()
+                if trimmed:
+                    pos = line_pos + match.start() + len(part) - len(part.lstrip())
+                    end = line_pos + match.start() + len(part.rstrip())
+                    chunks.append(_LineChunk(
+                        _unmask_literal_semicolons(trimmed),
+                        pos if exact else line_pos,
+                        end if exact else offset,
+                        exact,
+                    ))
             continue
         try:
             norm_line = re.sub(r"(?<![&|;'\"])([;&|]{1,2})(?![&|;'\"])", r" \1 ", line)
             raw_tokens = shlex.split(norm_line, posix=True)
         except ValueError:
-            chunks.extend(re.split(r";|&&|\|\||\||&", line))
+            for fragment in _RE_CHUNK_SPLIT.split(line):
+                chunks.append(_LineChunk(_unmask_literal_semicolons(fragment), line_pos, offset, False))
             continue
         curr = []
         for tok in raw_tokens:
             if tok in (";", "&&", "||", "|", "&"):
                 if curr:
-                    chunks.append(" ".join(shlex.quote(t) for t in curr))
+                    chunks.append(_LineChunk(_unmask_literal_semicolons(shlex.join(curr)), line_pos, offset, False))
                     curr = []
             elif tok.endswith(";") or tok.endswith("&"):
                 stripped = tok.rstrip(";&")
                 if stripped:
                     curr.append(stripped)
                 if curr:
-                    chunks.append(" ".join(shlex.quote(t) for t in curr))
+                    chunks.append(_LineChunk(_unmask_literal_semicolons(shlex.join(curr)), line_pos, offset, False))
                     curr = []
             else:
                 curr.append(tok)
         if curr:
-            chunks.append(" ".join(shlex.quote(t) for t in curr))
-    return [_unmask_literal_semicolons(c) for c in chunks]
+            chunks.append(_LineChunk(_unmask_literal_semicolons(shlex.join(curr)), line_pos, offset, False))
+    return chunks
 
 
-# TK-63: the closed grammar every loosening requires (owner decision
-# 2026-10-22: single simple commands only). The gate does not model shell
-# state, so an exemption is computed only on a raw command whose every
-# character is in a closed allow-list: then its shell words are exactly
-# the shlex words, nothing expands except an anchor (`~/`, `"$HOME/…"`)
-# or a final `*` component of a target, and no earlier command or
-# assignment can change what the words mean. Anything else keeps today's
-# verdict.
+def _split_into_chunks(command: str) -> list[str]:
+    return [chunk.text for chunk in _line_chunks(command)]
+
+
+# TK-63: the closed grammar for a raw simple command. TK-83 also uses it
+# for an rm occurrence when the surrounding chain proves it independent.
+# The only expansions admitted here are a home anchor and a target's final
+# glob component. Callers must establish that surrounding operations leave
+# their meaning intact.
 _EXEMPTION_HEADS = frozenset({
     "rm", "find", "chmod", "chown", "chgrp", "cargo", "git", "pg_restore",
 })
@@ -438,6 +448,162 @@ def _closed_grammar_words(command: str) -> GrammarWords | None:
     return GrammarWords(words, tuple(globs))
 
 
+_CHAIN_SEPARATORS = frozenset({"&&", "||", ";", "\n", "|", "|&"})
+_PIPE_SEPARATORS = frozenset({"|", "|&"})
+
+
+def _flat_operations(command, chunks, parsed):
+    """Source operations of a complete flat chain."""
+    if parsed is None:
+        if not all(chunk.exact for chunk in chunks):
+            return None
+        positions = []
+        for chunk in chunks:
+            raw = command[chunk.pos:chunk.end]
+            start = chunk.pos + len(raw) - len(raw.lstrip(" \t\n\r"))
+            end = chunk.pos + len(raw.rstrip(" \t\n\r"))
+            positions.append((start, end))
+    else:
+        if parsed.nested or parsed.function_names or parsed.heredocs:
+            return None
+        if any(u.end is None or u.redirections or u.dyn_head or u.variant_of is not None for u in parsed.units):
+            return None
+        positions = [(unit.pos, unit.end) for unit in parsed.units]
+    if not positions or command[:positions[0][0]].strip(" \t\n"):
+        return None
+    # A single list terminator has no effect of its own. Reject background
+    # execution, incomplete operators and ambiguous trailing syntax.
+    if not re.fullmatch(r"[ \t]*;?[ \t\n]*", command[positions[-1][1]:]):
+        return None
+
+    out = []
+    previous_end = None
+    for start, end in positions:
+        if previous_end is None:
+            separator = None
+        else:
+            gap = command[previous_end:start]
+            separator = gap.strip(" \t\n\r") or ("\n" if "\n" in gap else "")
+            if separator not in _CHAIN_SEPARATORS:
+                return None
+        out.append((start, end, separator))
+        previous_end = end
+    return out
+
+
+def _neutral_operation(raw, parsed_words=None):
+    """Effects of literal-argument commands that only report or exit."""
+    if parsed_words is None:
+        candidates = raw.split()
+        if any(_bare_word(word) is None for word in candidates):
+            return False
+        words = candidates
+    else:
+        if any(
+            word.expands or (
+                _bare_word(word.raw) is None
+                and (not word.quoted or _quoted_word(word.raw) is None)
+            )
+            for word in parsed_words
+        ):
+            return False
+        words = [word.value for word in parsed_words]
+    if not words:
+        return False
+    head, *args = words
+    if head in (":", "true", "false", "echo"):
+        return True
+    if head == "pwd":
+        return all(arg in ("-L", "-P", "--") for arg in args)
+    if head == "whoami":
+        return not args
+    if head == "printf":
+        if args[:1] == ["--"]:
+            args = args[1:]
+        return not args or (
+            not args[0].startswith("-") and re.fullmatch(r"(?:[^%]|%%|%[sdbq])*", args[0]) is not None
+        )
+    return False
+
+
+_RM_PIPE_OPTIONS = frozenset({"--recursive", "--force"})
+_RM_PIPE_SHORT = frozenset("rRf")
+
+
+def _quiet_rm(words):
+    options = []
+    for arg in words[1:]:
+        if arg == "--":
+            break
+        if arg.startswith("-"):
+            options.append(arg)
+    return (
+        any(arg == "--force" or not arg.startswith("--") and "f" in arg for arg in options)
+        and all(arg in _RM_PIPE_OPTIONS or arg.startswith("-") and set(arg[1:]) <= _RM_PIPE_SHORT for arg in options)
+    )
+
+
+def _compound_rm_targets(command, chunks, parsed, triggered):
+    if (
+        "rm" not in command
+        or (triggered and parsed is None)
+        or (len(chunks) < 2 and (parsed is None or len(parsed.units) < 2))
+    ):
+        return {}, {}
+    operations = _flat_operations(command, chunks, parsed)
+    if operations is None or len(operations) < 2:
+        return {}, {}
+
+    facts = []
+    for index, (start, end, separator) in enumerate(operations):
+        raw = command[start:end]
+        grammar = _closed_grammar_words(raw) if "rm" in raw else None
+        if grammar is not None and grammar.words[0] != "rm":
+            grammar = None
+        words = parsed.units[index].words if parsed is not None else None
+        facts.append((start, separator, grammar, _neutral_operation(raw, words)))
+
+    by_chunk = {}
+    by_position = {}
+    eligible = True
+    first = 0
+    while first < len(facts):
+        last = first + 1
+        while last < len(facts) and facts[last][1] in _PIPE_SEPARATORS:
+            last += 1
+        if eligible:
+            group = facts[first:last]
+            for relative_index, (position, _, grammar, _) in enumerate(group):
+                if grammar is None:
+                    continue
+                another_effect = any(not neutral and index != relative_index
+                                     for index, (_, _, _, neutral) in enumerate(group))
+                if another_effect or (len(group) > 1 and not _quiet_rm(grammar.words)):
+                    continue
+                if parsed is None:
+                    by_chunk[first + relative_index] = grammar
+                by_position[position] = grammar
+            eligible = all(neutral for _, _, _, neutral in group)
+        first = last
+    if parsed is not None and by_position:
+        # A legacy fragment can span more than one operation on a quoted
+        # line. Attach precise rm words only when its source contains one
+        # possible rm occurrence, so it cannot inherit a neighbor's targets.
+        rm_positions = []
+        for unit in parsed.units:
+            argv = _unwrap_tokens([word.value for word in unit.words])
+            if argv and os.path.basename(argv[0]) == "rm":
+                rm_positions.append(unit.pos)
+        for index, chunk in enumerate(chunks):
+            left = bisect_left(rm_positions, chunk.pos)
+            right = bisect_left(rm_positions, chunk.end)
+            if right - left == 1:
+                grammar = by_position.get(rm_positions[left])
+                if grammar is not None:
+                    by_chunk[index] = grammar
+    return by_chunk, by_position
+
+
 # TK-73: the structural parser (shell_parse) only ADDS evaluations to the
 # line-based path of evaluate_security. _needs_parse is a pure cost
 # optimisation: the line-based path always runs, so a missed trigger only
@@ -450,9 +616,9 @@ def parse_command(text):
     return shell_parse.parse_command(text)
 
 
-def extract_substitutions(text):
+def extract_substitutions(text, *, with_offsets=False):
     from . import shell_parse
-    return shell_parse.extract_substitutions(text)
+    return shell_parse.extract_substitutions(text, with_offsets=with_offsets)
 
 
 _RE_PARSE_TRIGGER = re.compile("['\"$`<({#\\\\\\n]")
@@ -530,10 +696,16 @@ _DATA_SINK_HEADS = frozenset({
 _RE_HEREDOC_TOKEN = re.compile(r"\d*(<<|<<-)$")
 
 
-def _heredoc_covers(chunk: str, parsed, which: str = "body") -> bool:
+def _heredoc_covers(chunk: str, parsed, which: str = "body", pos=None) -> bool:
     """True when the chunk is a piece of a heredoc body line; which selects
     the delimiter kind: "body" (any body), "quoted" (the shell never expands
     the text) or "unquoted" (the shell expands it, TK-74 п.6(а))."""
+    if pos is not None and parsed.heredoc_offsets_complete:
+        return any(
+            body.body_start <= pos < body.body_end
+            and (which == "body" or body.quoted == (which == "quoted"))
+            for body in parsed.heredocs
+        )
     lines = {
         "body": parsed.heredoc_body_lines,
         "quoted": parsed.heredoc_quoted_lines,
@@ -595,29 +767,39 @@ def _heredoc_data_only(parsed) -> bool:
 
 
 def _run_chunk(
-    chunk, exempt, decisions, parsed=None, broad=False, done=None, dropped=None, heredoc_memo=None
+    chunk, exempt, decisions, parsed=None, broad=False, done=None, dropped=None, heredoc_memo=None,
+    *, operation=(), source_pos=None, rm_words=None, failures=None, exact_network=False,
+    literal_pipes=False, sql_argv=None,
 ):
     """Evaluate one chunk (a line-based chunk or a parser unit): returns a
     deny decision or None and appends an ask to decisions. A failure in the
     chunk never discards the rest (broad: any exception, for parser units).
-    done: collects (chunk, exempt-or-not) of evaluations that completed, so
-    a parser unit equal to an already judged chunk is not judged twice.
+    done records completed checks at a source occurrence. A parser unit at
+    another occurrence needs its own evaluation, even if its text matches.
     heredoc_memo: one-cell memo of one command (TK-74 п.6(а)), so the
     heredoc data-sink predicate runs at most once per command and only after
     an irreversible ask; a call without it computes the predicate directly."""
     try:
-        dec = _evaluate_chunk(chunk, exempt)
+        if rm_words is not None or exact_network or literal_pipes or sql_argv is not None:
+            dec = _evaluate_chunk(
+                chunk, exempt, rm_words=rm_words, exact_network=exact_network, literal_pipes=literal_pipes,
+                sql_argv=sql_argv,
+            )
+        else:
+            dec = _evaluate_chunk(chunk, exempt)
         if done is not None:
-            done.add((chunk, exempt is None))
+            done.add((operation, chunk, exempt is None))
             # A unit that only differs by quotes around plain whole words
             # (`'TODO'` -> `TODO`) is judged by this same evaluation.
             if "'" in chunk or '"' in chunk:
-                done.add((_RE_PLAIN_QUOTED.sub(r"\2", chunk), exempt is None))
+                done.add((operation, _RE_PLAIN_QUOTED.sub(r"\2", chunk), exempt is None))
         if dec.decision == "deny":
             return dec
         if dec.decision == "ask":
-            decisions.append(dec)
+            _record_ask(decisions, dec, *operation)
     except (Exception if broad else ValueError) as exc:
+        if failures is not None:
+            failures.append(operation)
         # Malformed syntax fallback
         for bad_pat in _MALFORMED_DENY_PATTERNS:
             if re.search(bad_pat, chunk):
@@ -635,11 +817,7 @@ def _run_chunk(
         # a heredoc body line is a fragment of a multi-line quote; the
         # parser's units judge it, so no gate-error ask for it.
         if looks_irreversible(chunk):
-            ask = SecurityDecision(
-                decision="ask",
-                reason=f"actx security gate internal error on irreversible command: {exc}",
-                category="T6_GATE_ERROR",
-            )
+            ask = _gate_error(exc)
             # TK-74 п.6(а): a quote-bearing line of a quoted heredoc body that
             # only feeds a data-sink head (python3 - <<'E', cat <<'E') is data,
             # not an irreversible command fragment; the ask drops like a
@@ -659,24 +837,34 @@ def _run_chunk(
                     data_only = heredoc_memo["data"]
             if (
                 data_only
-                and _heredoc_covers(chunk, parsed, which="quoted")
-                and not _heredoc_covers(chunk, parsed, which="unquoted")
+                and _heredoc_covers(chunk, parsed, which="quoted", pos=source_pos)
+                and not _heredoc_covers(chunk, parsed, which="unquoted", pos=source_pos)
             ):
                 if dropped is not None:
-                    dropped.append(ask)
+                    _record_ask(dropped, ask, *operation, public_reason="The gate could not finish checking the operation.")
                 else:
-                    decisions.append(ask)
-            elif parsed is None or _heredoc_covers(chunk, parsed):
-                decisions.append(ask)
+                    _record_ask(decisions, ask, *operation, public_reason="The gate could not finish checking the operation.")
+            elif parsed is None or _heredoc_covers(chunk, parsed, pos=source_pos):
+                _record_ask(decisions, ask, *operation, public_reason="The gate could not finish checking the operation.")
             elif dropped is not None:
-                dropped.append(ask)
+                _record_ask(dropped, ask, *operation, public_reason="The gate could not finish checking the operation.")
     return None
 
 
-class _Seen(set):
-    """Nested texts judged so far by one top-level call, and their size."""
+def _gate_error(exc):
+    return SecurityDecision(
+        "ask", f"actx security gate internal error on irreversible command: {exc}", "T6_GATE_ERROR",
+    )
+
+
+class _Seen:
+    """Shared work budget of one top-level call."""
 
     chars = 0
+    limit_reported = False
+
+    def __init__(self):
+        self.spans = set()
 
 
 _MAX_NESTED_CHARS = 12_000
@@ -687,29 +875,31 @@ _NESTED_LIMIT_ASK = SecurityDecision(
 )
 
 
-def _eval_nested(text, cwd, seen, decisions, rdyn=True):
-    """Whole-gate evaluation of a text the shell runs as commands. seen is
-    shared by the whole recursion of one top-level call: the evaluation is
-    pure and every verdict reaches the top, so a repeat adds nothing (and
-    nested `$((` would otherwise re-evaluate the same texts exponentially)."""
-    key = (text, rdyn)
-    if key in seen or not text.strip():
+def _eval_nested(text, cwd, seen, decisions, rdyn=True, *, operation=(), offset=None):
+    """Evaluate the nested occurrence without inheriting decisions from identical text."""
+    if not text.strip():
         return None
+    if offset is not None:
+        span = (offset, offset + len(text), rdyn)
+        if span in seen.spans:
+            return None
+        seen.spans.add(span)
     # Total size of the nested texts judged by one top-level call: a
     # pathological nesting has quadratically many distinct substrings.
     seen.chars += len(text)
     if seen.chars > _MAX_NESTED_CHARS:
-        decisions.append(_NESTED_LIMIT_ASK)
+        if not seen.limit_reported:
+            _record_ask(decisions, _NESTED_LIMIT_ASK, *operation)
+            seen.limit_reported = True
         return None
-    seen.add(key)
     try:
-        dec = evaluate_security(text, cwd, _nested=True, _seen=seen, _rdyn=rdyn)
+        dec = evaluate_security(text, cwd, _nested=True, _seen=seen, _rdyn=rdyn, _offset=offset)
     except Exception:
         return None
     if dec.decision == "deny":
         return dec
     if dec.decision == "ask":
-        decisions.append(dec)
+        _record_ask(decisions, dec, *operation)
     return None
 
 
@@ -726,17 +916,21 @@ def _c_operand(tokens, j):
     return None
 
 
-def _head_index(tokens):
+def _head_index(tokens, words=None):
     """Index of the command a unit's words run after env assignments and
     wrapper commands, skipping each wrapper's options together with their
     values (`timeout -s KILL 5 sh`), or None."""
     from .shell_parse import _WRAPPER_VALUE_OPTIONS
 
     i, n = 0, len(tokens)
+    if words is not None:
+        stripped = _strip_actx_prefix(tokens)
+        if stripped is not None:
+            i = n - len(stripped)
     while i < n:
         t = tokens[i]
         base = os.path.basename(t)
-        if _RE_ASSIGN_WORD.match(t):
+        if _RE_ASSIGN_WORD.match(t if words is None else words[i].raw):
             i += 1
         elif _RE_REDIRECT_WORD.match(t):
             i += 1 if t.lstrip("0123456789").strip("<>&") else 2  # operator alone: target follows
@@ -754,8 +948,136 @@ def _head_index(tokens):
                 else:
                     break
         else:
+            prefix = None if words is None else run_prefix_split(tokens[i:])
+            if prefix is not None:
+                i += len(prefix[1])
+                continue
             return i
     return None
+
+
+_NETWORK_HEADS = _NETWORK_CLIENTS | _DNS_TOOLS | {"ping", "traceroute"}
+_RE_REDIRECTION_FD = re.compile(r"(?P<fd>[0-9]+|\{[^}]+\})?(?P<op>[&<>|]+-?)")
+
+
+def _redirection_fd(redirection):
+    match = _RE_REDIRECTION_FD.fullmatch(redirection.operator)
+    if match is None:
+        return None, None
+    op = match["op"]
+    text = match["fd"]
+    if text is None:
+        return (0 if op.startswith("<") else 1), op
+    return (int(text) if text.isascii() and text.isdecimal() else None), op
+
+
+def _stdin_heredoc(redirections, bodies):
+    """Track the actual fd 0 source across ordered fd assignments and copies."""
+    bound = {}
+    for redirection in redirections:
+        fd, operator = _redirection_fd(redirection)
+        if fd is None:
+            return None
+        if operator in ("<<", "<<-"):
+            bound[fd] = bodies.get(redirection.pos)
+        elif operator in ("<&", ">&"):
+            target = redirection.target.value
+            source = target.removesuffix("-")
+            if not redirection.target.expands and source.isascii() and source.isdecimal():
+                fd_source = int(source)
+                body = bound.get(fd_source)
+                if target.endswith("-"):
+                    bound.pop(fd_source, None)
+                if fd != fd_source or target == source:
+                    bound[fd] = body
+            else:
+                bound.pop(fd, None)
+        else:
+            bound.pop(fd, None)
+    return bound.get(0)
+
+
+def _connected_pipe(command, left, right):
+    if right.sep_before not in _PIPE_SEPARATORS or not left.end:
+        return False
+    if command[left.end:right.pos].strip() not in _PIPE_SEPARATORS:
+        return False
+    return (
+        all(_redirection_fd(redir)[0] not in (None, 1) for redir in left.redirections)
+        and all(_redirection_fd(redir)[0] not in (None, 0) for redir in right.redirections)
+    )
+
+
+def _pipe_receiver(raw, effective):
+    if effective and os.path.basename(effective[0]) in _SHELL_HEADS:
+        head_at = next((i for i, word in enumerate(raw) if word == effective[0]), 0)
+        if any(os.path.basename(word) in ("xargs", "parallel") for word in raw[:head_at]):
+            if _c_operand(effective, 0) is not None:
+                # With an existing -c operand, the incoming words are shell
+                # arguments. The explicit shell body is checked separately.
+                return []
+    return effective
+
+
+def _check_operation_links(command, chunks, parsed, triggered):
+    """Check exact network argv, one operation's redirected stdin and direct pipe edges."""
+    positions = set()
+    if parsed is None:
+        if triggered or "|" not in command or ">" in command:
+            return None, positions
+        flat = _flat_operations(command, chunks, None)
+        if flat is None:
+            return None, positions
+        previous = []
+        for start, end, separator in flat:
+            raw = _fast_tokenize(command[start:end])
+            argv = _unwrap_tokens(raw)
+            if separator in _PIPE_SEPARATORS:
+                deny = _check_interpreter_pipe(previous, _pipe_receiver(raw, argv))
+                if deny:
+                    return deny, positions
+                if argv and os.path.basename(argv[0]) == "tee":
+                    continue
+            previous = argv
+        return None, positions
+
+    if "|" not in command and not any(head in parsed.canonical for head in _NETWORK_HEADS):
+        return None, positions
+    heredocs = {body.redirect_pos: body for body in parsed.heredocs}
+    previous_unit, previous_argv = None, []
+    for unit in parsed.units:
+        if unit.variant_of is not None:
+            continue
+        argv = [word.value for word in unit.words]
+        head_index = _head_index(argv, unit.words)
+        if head_index is None or unit.dyn_head:
+            effective = []
+        else:
+            effective = argv[head_index:]
+        if previous_unit is not None and _connected_pipe(command, previous_unit, unit):
+            deny = _check_interpreter_pipe(previous_argv, _pipe_receiver(argv, effective))
+            if deny:
+                return deny, positions
+            if not effective or os.path.basename(effective[0]) != "tee":
+                previous_argv = effective
+        else:
+            previous_argv = effective
+        previous_unit = unit
+        if not effective or os.path.basename(effective[0]) not in _NETWORK_HEADS:
+            continue
+        raw = command[unit.pos:unit.end]
+        deny = _check_exfiltration(raw, argv, words=unit.words, head_index=head_index)
+        if deny:
+            return deny, positions
+        positions.add(unit.pos)
+        body = _stdin_heredoc(unit.redirections, heredocs)
+        if body is not None:
+            deny = _check_curl_config_heredoc(
+                effective, command[body.body_start:body.body_end], body.quoted,
+            )
+            if deny:
+                return deny, positions
+    return None, positions
 
 
 def _shell_word(word, any_word=False):
@@ -836,11 +1158,15 @@ def _rdyn_check(unit, nested, rdyn=True):
     return _RDYN_ASK if nested and rdyn and unit.dyn_head else None
 
 
-def _evaluate_parsed(parsed, cwd, exempt, nested, decisions, done, seen, rdyn):
+def _evaluate_parsed(
+    parsed, cwd, exempt, nested, decisions, done, seen, rdyn,
+    *, targets=None, failures=None, network_positions=(), source="", offset=None,
+    literal_pipes=False, sql_operations=None,
+):
     """R1-R3 of evaluate_security: parser units (with dialect variants),
     nested texts and shell bodies. Returns a deny decision or None; asks
     are appended to decisions."""
-    if "|" in parsed.canonical and _RE_PIPE_TO_SHELL.search(parsed.canonical):
+    if not literal_pipes and "|" in parsed.canonical and _RE_PIPE_TO_SHELL.search(parsed.canonical):
         try:
             t3 = _check_obfuscation_and_eval(parsed.canonical, [])
         except Exception:
@@ -848,58 +1174,128 @@ def _evaluate_parsed(parsed, cwd, exempt, nested, decisions, done, seen, rdyn):
         if t3:
             if t3.decision == "deny":
                 return t3
-            decisions.append(t3)
+            _record_ask(decisions, t3)
     # TK-63: a unit gets the exemption only when it is the sole command.
     unit_exempt = exempt if len(parsed.units) == 1 and not parsed.nested else None
     items = [(u.pos, 0, u) for u in parsed.units] + [(nd.pos, 1, nd) for nd in parsed.nested]
     items.sort(key=lambda it: (it[0], it[1]))
     for _pos, kind, item in items:
         if kind == 1:
-            dec = _eval_nested(item.text, cwd, seen, decisions, item.kind != "arith_alt")
+            prefix = {"subst": 2, "procsubst": 2, "backtick": 1, "arith_alt": 2}.get(item.kind)
+            child_offset = None
+            if offset is not None and prefix is not None:
+                start = item.pos + prefix
+                if source[start:start + len(item.text)] == item.text:
+                    child_offset = offset + start
+            dec = _eval_nested(
+                item.text, cwd, seen, decisions, item.kind != "arith_alt",
+                operation=(("character", item.pos + 1), ("nested command", 1)),
+                offset=child_offset,
+            )
             if dec:
                 return dec
             continue
+        operation = (("character", item.pos + 1),)
+        if item.variant_of is not None:
+            operation += (("dialect reading", item.variant_of + 1),)
         ask = _rdyn_check(item, nested, rdyn)
         if ask:
-            decisions.append(ask)
+            _record_ask(decisions, ask, *operation)
         text = item.text.strip()
-        if text and (text, unit_exempt is None) not in done:
-            dec = _run_chunk(text, unit_exempt, decisions, broad=True)
+        if text and (operation, text, unit_exempt is None) not in done:
+            dec = _run_chunk(
+                text, unit_exempt, decisions, broad=True, operation=operation,
+                rm_words=None if targets is None else targets.get(item.pos), failures=failures,
+                exact_network=item.variant_of is None and item.pos in network_positions,
+                literal_pipes=literal_pipes,
+                sql_argv=sql_operations.get(item.pos) if sql_operations and item.variant_of is None else None,
+            )
             if dec:
                 return dec
-        for body in _shell_bodies(item):
-            dec = _eval_nested(body, cwd, seen, decisions)
+        for index, body in enumerate(_shell_bodies(item), 1):
+            dec = _eval_nested(
+                body, cwd, seen, decisions, operation=operation + (("shell body", index),),
+            )
             if dec:
                 return dec
     return None
 
 
-def _evaluate_unparsed(command, cwd, nested, decisions, seen):
+def _evaluate_unparsed(command, cwd, nested, decisions, seen, *, offset=None):
     """INV-02: the parser gave up; the line-based path already ran, and the
     bodies a plain scan finds in substitutions go to the whole gate. At the
     top level an unbalanced substitution asks."""
-    bodies = extract_substitutions(command)
+    bodies = extract_substitutions(command, with_offsets=True)
     if bodies is None:
         if not nested and any(m in command for m in ("$(", "`", "<(", ">(")):
-            decisions.append(_UNPARSED_ASK)
+            _record_ask(decisions, _UNPARSED_ASK)
         return None
-    for body in bodies:
-        dec = _eval_nested(body, cwd, seen, decisions)
+    for position, body, exact in bodies:
+        child_offset = offset + position if exact and offset is not None else None
+        dec = _eval_nested(
+            body, cwd, seen, decisions, operation=(("character", position + 1), ("nested command", 1)),
+            offset=child_offset,
+        )
         if dec:
             return dec
     return None
 
 
+def _line_locations(command, chunks, parsed):
+    """Align legacy results to source occurrences when their spans prove the mapping."""
+    units = [] if parsed is None else [u for u in parsed.units if u.variant_of is None]
+    def matches(chunk, unit):
+        if not chunk.pos <= unit.pos < chunk.end:
+            return False
+        if _RE_PLAIN_QUOTED.sub(r"\2", chunk.text.strip()) == _RE_PLAIN_QUOTED.sub(r"\2", unit.text):
+            return True
+        if not unit.dyn_head and not unit.redirections:
+            try:
+                return shlex.split(chunk.text) == [word.value for word in unit.words]
+            except ValueError:
+                return False
+        return False
+
+    if len(units) == len(chunks) and all(matches(chunk, unit) for chunk, unit in zip(chunks, units)):
+        return [(("character", unit.pos + 1), unit.pos, unit.pos) for unit in units]
+    unit_ends = {unit.pos: unit.end for unit in units}
+    locations = []
+    for index, chunk in enumerate(chunks, 1):
+        if chunk.exact:
+            raw = command[chunk.pos:chunk.end]
+            start = chunk.pos + len(raw) - len(raw.lstrip())
+            end = chunk.pos + len(raw.rstrip())
+            exact_unit = start if unit_ends.get(start) == end else None
+            locations.append((("character", start + 1), chunk.pos, exact_unit))
+        else:
+            locations.append((("operation", index), chunk.pos, None))
+    return locations
+
+
+def _parsed_sql_operations(parsed):
+    heads = ("psql", "sqlite3", "duckdb", "pg_restore")
+    if parsed is None or not any(head in parsed.canonical for head in heads):
+        return {}
+    return {
+        unit.pos: tuple(word.value for word in unit.words)
+        for unit in parsed.units
+        if unit.variant_of is None and not unit.dyn_head and not unit.redirections
+        and any(head in unit.text for head in heads)
+        and all(not word.expands for word in unit.words)
+    }
+
+
 def evaluate_security(
-    command: str, cwd: str | None = None, *, _nested: bool = False, _seen=None, _rdyn: bool = True
+    command: str, cwd: str | None = None, *, _nested: bool = False, _seen=None, _rdyn: bool = True,
+    _offset=None,
 ) -> SecurityDecision:
     """Evaluate a shell command string against the security gatekeeper policies.
 
     Returns SecurityDecision(decision="allow"|"deny"|"ask", reason=..., category=...).
     Fail-open on internal parser errors to guarantee uninterrupted developer workflow.
-    _nested: a recursive call from inside the gate (`sh -c` body); it never
-    gets the TK-63 exemptions. _seen, _rdyn: private state of that recursion
-    (evaluated nested texts; whether R-DYN applies to this call's units).
+    _nested: a recursive call from inside the gate (`sh -c` body); it keeps
+    the conservative target checks. The remaining private parameters carry
+    the nested work budget, dialect reading and original source offset.
     """
     if not command or not isinstance(command, str):
         return _DECISION_ALLOW
@@ -937,12 +1333,7 @@ def evaluate_security(
                 category="T4_DESTRUCTIVE_MUTATION",
             )
 
-        # Fast global check for pipe to interpreter
-        if "|" in command and _RE_PIPE_TO_SHELL.search(command):
-            t3 = _check_obfuscation_and_eval(command, [])
-            if t3:
-                return t3
-
+        decisions = []
         # Scoped check for AI co-authorship metadata in git commit commands
         cmd_lower = command.lower()
         if "co-authored-by" in cmd_lower and "git" in cmd_lower and "commit" in cmd_lower:
@@ -964,7 +1355,7 @@ def evaluate_security(
                     )
 
         # Split compound commands respecting quotes and newlines
-        chunks = _split_into_chunks(command)
+        chunks = _line_chunks(command)
         if len(chunks) > 100:
             return SecurityDecision(
                 decision="deny",
@@ -972,7 +1363,8 @@ def evaluate_security(
                 category="T4_DESTRUCTIVE_MUTATION",
             )
 
-        if exempt is not None and sum(1 for c in chunks if c.strip()) != 1:
+        chunks = [chunk for chunk in chunks if chunk.text.strip()]
+        if exempt is not None and len(chunks) != 1:
             exempt = None
 
         # TK-73: one structural parse (the trigger is a cost optimisation
@@ -983,44 +1375,96 @@ def evaluate_security(
         except Exception:
             parsed = None
 
-        decisions = []
+        # A literal pipe in a parsed argument is data. Keep the historical
+        # path when an actual pipe, a conditional OR, a dialect variant or
+        # a nested reading exists. The historical scan treats OR as risky.
+        literal_pipes = (
+            "|" in command and parsed is not None and not parsed.nested
+            and not parsed.heredocs and parsed.heredoc_offsets_complete
+            and not parsed.function_names and bool(parsed.units)
+            and all(
+                unit.sep_before not in ("|", "|&", "||") and not unit.dyn_head
+                and unit.variant_of is None for unit in parsed.units
+            )
+        )
+        if not literal_pipes and "|" in command and _RE_PIPE_TO_SHELL.search(command):
+            t3 = _check_obfuscation_and_eval(command, [])
+            if t3 and t3.decision == "deny":
+                return t3
+            if t3 and t3.decision == "ask":
+                _record_ask(decisions, t3)
+
+        failures = []
+        network_deny = None
+        network_positions = set()
+        try:
+            network_deny, network_positions = _check_operation_links(command, chunks, parsed, triggered)
+        except Exception:
+            failures.append(())
+        if _nested or raw_command != command or failures:
+            by_chunk, by_position = {}, {}
+        else:
+            try:
+                by_chunk, by_position = _compound_rm_targets(command, chunks, parsed, triggered)
+            except Exception:
+                by_chunk, by_position = {}, {}
+        locations = _line_locations(command, chunks, parsed)
+        sql_operations = _parsed_sql_operations(parsed)
         done = set()
         dropped = []
         # TK-74 п.6(а): one cell per command for the heredoc data-sink
         # predicate, filled on the first irreversible ask (F14).
         heredoc_memo = {}
         seen = _Seen() if _seen is None else _seen
-        for chunk in chunks:
-            chunk = chunk.strip()
-            if not chunk:
-                continue
+        for index, (chunk, (location, source_pos, exact_unit)) in enumerate(zip(chunks, locations, strict=True)):
+            operation = (location,)
             dec = _run_chunk(
-                chunk, exempt, decisions, parsed, done=done, dropped=dropped,
-                heredoc_memo=heredoc_memo,
+                chunk.text.strip(), exempt, decisions, parsed, broad=True, done=done, dropped=dropped,
+                heredoc_memo=heredoc_memo, operation=operation, source_pos=source_pos,
+                rm_words=by_chunk.get(index), failures=failures if index in by_chunk else None,
+                exact_network=exact_unit in network_positions, literal_pipes=literal_pipes,
+                sql_argv=sql_operations.get(exact_unit),
             )
             if dec:
                 return dec
-
         # An error while adding the parser's evaluations must not drop the
         # line-based verdict (it stands as the pre-TK-73 gate gave it).
         dec = None
+        offset = (_offset if _nested else 0) if command == raw_command else None
         try:
             if parsed is not None:
-                dec = _evaluate_parsed(parsed, cwd, exempt, _nested, decisions, done, seen, _rdyn)
+                dec = _evaluate_parsed(
+                    parsed, cwd, exempt, _nested, decisions, done, seen, _rdyn,
+                    targets=by_position, failures=failures, network_positions=network_positions,
+                    source=command, offset=offset, literal_pipes=literal_pipes,
+                    sql_operations=sql_operations,
+                )
             elif triggered:
-                dec = _evaluate_unparsed(command, cwd, _nested, decisions, seen)
+                dec = _evaluate_unparsed(command, cwd, _nested, decisions, seen, offset=offset)
         except Exception:
             # The T6 asks R0 dropped for multi-line quote fragments relied on
             # this parse: keep them.
-            decisions.extend(dropped)
+            failures.append(())
             dec = None
         if dec:
             return dec
+        if network_deny:
+            return network_deny
 
-        if decisions:
-            return decisions[0]
+        if failures:
+            decisions.extend(dropped)
+            if by_position and parsed is not None:
+                # Structural proof was provisional. Apply the original T4
+                # protection to just the affected line chunks.
+                for index in by_chunk:
+                    location, _, _ = locations[index]
+                    dec = _run_chunk(
+                        chunks[index].text.strip(), exempt, decisions, broad=True, operation=(location,),
+                    )
+                    if dec:
+                        return dec
 
-        return _DECISION_ALLOW
+        return _confirmed_asks(decisions) or _DECISION_ALLOW
 
     except Exception as exc:
         # REQ-04 (TK-70): the same ask for the whole-command failure path;

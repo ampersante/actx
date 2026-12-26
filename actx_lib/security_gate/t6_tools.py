@@ -13,7 +13,7 @@ import shlex
 
 from actx_lib import cli_families
 
-from .common import SecurityDecision, _unwrap_tokens
+from .common import SecurityDecision, _confirmed_asks, _record_ask, _unwrap_tokens
 from .t5_supply import _first_positional
 from .t6_git import _check_high_risk_git
 from .t6_sql import _check_sql
@@ -761,6 +761,7 @@ def _check_gradlew(command: str, raw_tokens: list[str], words: list[str] | None 
     if not tokens or os.path.basename(tokens[0]) != "gradlew":
         return None
     local_tasks = _gradle_local_words(words)
+    asks = []
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
@@ -777,13 +778,17 @@ def _check_gradlew(command: str, raw_tokens: list[str], words: list[str] | None 
             idx += 1
             continue
         if cli_families.gradle_task_class(tok) == "ask":
-            return SecurityDecision(
+            decision = SecurityDecision(
                 decision="ask",
                 reason=f"Executing gradlew {tok} mutates remote artifacts or deletes build outputs, requiring human confirmation",
                 category="T6_HIGH_RISK_GRADLEW",
             )
+            _record_ask(
+                asks, decision, ("Gradle argument", idx + 1), rule="Gradle restricted task",
+                public_reason="The Gradle task mutates remote artifacts or deletes build outputs",
+            )
         idx += 1
-    return None
+    return _confirmed_asks(asks)
 
 
 def looks_irreversible(command: str) -> bool:

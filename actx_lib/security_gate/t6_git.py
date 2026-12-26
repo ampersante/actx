@@ -10,7 +10,7 @@ import re
 
 from actx_lib import cli_families
 
-from .common import SecurityDecision, _strip_redirection, _unwrap_tokens
+from .common import SecurityDecision, _confirmed_asks, _record_ask, _strip_redirection, _unwrap_tokens
 
 
 
@@ -357,6 +357,11 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
     tokens = _unwrap_tokens(raw_tokens)
     if not tokens or os.path.basename(tokens[0]) != "git":
         return None
+    asks = []
+
+    def require(reason, rule, *location, public_reason=None):
+        decision = SecurityDecision(decision="ask", reason=reason, category="T6_HIGH_RISK_GIT")
+        _record_ask(asks, decision, *location, rule=rule, public_reason=public_reason)
 
     # Find the git subcommand, skipping multi-argument global flags
     subcmd = None
@@ -405,14 +410,14 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
         if _is_git_ask_config_key(key) or (
             ("alias." in kv or "alias " in kv) and ("force" in kv or "reset" in kv or "clean" in kv or "+" in kv)
         ):
-            return SecurityDecision(
-                decision="ask",
-                reason=f"Setting git config key '{key}' can redirect git into executing an arbitrary program",
-                category="T6_HIGH_RISK_GIT",
+            require(
+                f"Setting git config key '{key}' can redirect git into executing an arbitrary program",
+                "git configuration", ("argument", idx_c + 1),
+                public_reason="Git configuration can redirect Git into executing an arbitrary program",
             )
 
     if subcmd is None or subcmd_idx == -1:
-        return None
+        return _confirmed_asks(asks)
 
     sub_args = tokens[subcmd_idx + 1 :]
 
@@ -422,24 +427,25 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
     if subcmd == "config":
         is_write, key = _git_config_is_write(sub_args)
         if is_write and key and _is_git_ask_config_key(key):
-            return SecurityDecision(
-                decision="ask",
-                reason=f"Setting git config key '{key}' can redirect git into executing an arbitrary program",
-                category="T6_HIGH_RISK_GIT",
+            require(
+                f"Setting git config key '{key}' can redirect git into executing an arbitrary program",
+                "git configuration write",
+                public_reason="Writing Git configuration can redirect Git into executing an arbitrary program",
             )
 
     # TK-57 S7 (STEP-06, REQ-08): git exec-class argv flags on a rewritten
     # mutator (fetch/pull/push/clone/ls-remote/archive) ask; the rewriter
     # never admits them (closed grammar), so they also never auto-rewrite.
     if subcmd in _GIT_EXEC_FLAG_VERBS and _has_git_exec_argv_flag(subcmd, sub_args):
-        return SecurityDecision(
-            decision="ask",
-            reason=f"git {subcmd} with an executable-program argv flag (--upload-pack/--receive-pack/--exec) requires human confirmation",
-            category="T6_HIGH_RISK_GIT",
+        require(
+            f"git {subcmd} with an executable-program argv flag (--upload-pack/--receive-pack/--exec) requires human confirmation",
+            "Git executable program flag",
         )
 
     # git push --force / git push -f / git push -qf / git push +ref
     if subcmd == "push":
+        force_reason = "Force-pushing to remote git repository requires human confirmation"
+        saw_force = False
         for tok in sub_args:
             clean_tok = _strip_redirection(tok)
             if (
@@ -449,11 +455,9 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
                 or clean_tok.startswith("+")
                 or (clean_tok.startswith("-") and not clean_tok.startswith("--") and "f" in clean_tok)
             ):
-                return SecurityDecision(
-                    decision="ask",
-                    reason="Force-pushing to remote git repository requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
-                )
+                require(force_reason, "git force push")
+                saw_force = True
+                break
 
         # TK-70 REQ-02: push forms that delete or mass-update remote refs
         # without force - --mirror, --tags (and the tag-push sibling
@@ -464,31 +468,25 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             clean_tok = _strip_redirection(tok)
             if clean_tok.startswith("--"):
                 form = _git_push_long_name(clean_tok)
-                if form in _GIT_PUSH_FORCE_ASK:
-                    return SecurityDecision(
-                        decision="ask",
-                        reason="Force-pushing to remote git repository requires human confirmation",
-                        category="T6_HIGH_RISK_GIT",
-                    )
+                if form in _GIT_PUSH_FORCE_ASK and not saw_force:
+                    require(force_reason, "git force push")
+                    saw_force = True
                 if form in _GIT_PUSH_MASS_ASK:
-                    return SecurityDecision(
-                        decision="ask",
-                        reason=f"git push --{form} deletes or mass-updates remote refs and requires human confirmation",
-                        category="T6_HIGH_RISK_GIT",
+                    require(
+                        f"git push --{form} deletes or mass-updates remote refs and requires human confirmation",
+                        "git mass ref update",
                     )
             elif clean_tok.startswith("-") and not clean_tok.startswith("--"):
                 letters = _git_push_short_letters(clean_tok[1:])[0]
                 if "d" in letters:
-                    return SecurityDecision(
-                        decision="ask",
-                        reason="Deleting remote refs with 'git push -d/--delete' requires human confirmation",
-                        category="T6_HIGH_RISK_GIT",
+                    require(
+                        "Deleting remote refs with 'git push -d/--delete' requires human confirmation",
+                        "git ref deletion",
                     )
             elif clean_tok.startswith(":"):
-                return SecurityDecision(
-                    decision="ask",
-                    reason="Deleting a remote ref via a ':dst' refspec requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
+                require(
+                    "Deleting a remote ref via a ':dst' refspec requires human confirmation",
+                    "git ref deletion",
                 )
 
         # A destination branch in the protected set ({main, master} union
@@ -496,21 +494,20 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
         # `src:main`, `refs/heads/main`, `src:refs/heads/main`.
         positionals = _git_push_positionals(sub_args)
         protected = protected_branches()
-        for refspec in positionals[1:]:
+        for ref_index, refspec in enumerate(positionals[1:], 1):
             dst = _git_push_refspec_dst(refspec)
             if dst is None:
                 continue
             if "*" in dst:
-                return SecurityDecision(
-                    decision="ask",
-                    reason="Pushing a wildcard refspec updates several remote refs and requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
+                require(
+                    "Pushing a wildcard refspec updates several remote refs and requires human confirmation",
+                    "git wildcard refspec", ("refspec", ref_index),
                 )
             if dst in protected:
-                return SecurityDecision(
-                    decision="ask",
-                    reason=f"Pushing to protected branch '{dst}' requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
+                require(
+                    f"Pushing to protected branch '{dst}' requires human confirmation",
+                    "git protected destination", ("refspec", ref_index),
+                    public_reason="Pushing to a protected branch requires human confirmation",
                 )
 
     # git reset --hard
@@ -518,11 +515,11 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
         for tok in sub_args:
             clean_tok = _strip_redirection(tok)
             if clean_tok == "--hard" or clean_tok.startswith("--hard="):
-                return SecurityDecision(
-                    decision="ask",
-                    reason="Hard reset discards uncommitted changes and requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
+                require(
+                    "Hard reset discards uncommitted changes and requires human confirmation",
+                    "git hard reset",
                 )
+                break
 
     # git clean with -x / -X (removing ignored files)
     if subcmd == "clean" and not _git_clean_dry_run(words):
@@ -531,11 +528,11 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             if clean_tok in ("-x", "-X", "-fx", "-xf", "-fdx", "-dxf", "-fxd") or (
                 clean_tok.startswith("-") and not clean_tok.startswith("--") and ("x" in clean_tok or "X" in clean_tok)
             ):
-                return SecurityDecision(
-                    decision="ask",
-                    reason="Hard cleaning ignored workspace files requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
+                require(
+                    "Hard cleaning ignored workspace files requires human confirmation",
+                    "git hard clean",
                 )
+                break
 
     # git branch -D / -d -f / -f -d / -df / -fd / --delete --force
     if subcmd == "branch":
@@ -546,34 +543,32 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
                 or (clean_tok.startswith("-") and not clean_tok.startswith("--") and "D" in clean_tok)
                 or clean_tok in ("-df", "-fd")
             ):
-                return SecurityDecision(
-                    decision="ask",
-                    reason="Force-deleting git branch requires human confirmation",
-                    category="T6_HIGH_RISK_GIT",
+                require(
+                    "Force-deleting git branch requires human confirmation",
+                    "git branch deletion",
                 )
-        if ("-d" in sub_args or "--delete" in sub_args) and ("-f" in sub_args or "--force" in sub_args):
-            return SecurityDecision(
-                decision="ask",
-                reason="Force-deleting git branch requires human confirmation",
-                category="T6_HIGH_RISK_GIT",
-            )
+                break
+        else:
+            if ("-d" in sub_args or "--delete" in sub_args) and ("-f" in sub_args or "--force" in sub_args):
+                require(
+                    "Force-deleting git branch requires human confirmation",
+                    "git branch deletion",
+                )
 
     # git checkout . / git checkout -- . / git checkout -- * / whole tree pathspecs
     if subcmd == "checkout":
         if any(tok.strip("'\"") in (".", "*", ":(top)", ":(top)**", ":/") or tok.strip("'\"").startswith(":(top)") for tok in sub_args):
-            return SecurityDecision(
-                decision="ask",
-                reason="Discarding local changes via 'git checkout' requires human confirmation",
-                category="T6_HIGH_RISK_GIT",
+            require(
+                "Discarding local changes via 'git checkout' requires human confirmation",
+                "git checkout overwrite",
             )
 
     # git restore . / git restore -- . / git restore -- * / whole tree pathspecs
     if subcmd == "restore":
         if any(tok.strip("'\"") in (".", "*", ":(top)", ":(top)**", ":/") or tok.strip("'\"").startswith(":(top)") for tok in sub_args):
-            return SecurityDecision(
-                decision="ask",
-                reason="Discarding local changes via 'git restore' requires human confirmation",
-                category="T6_HIGH_RISK_GIT",
+            require(
+                "Discarding local changes via 'git restore' requires human confirmation",
+                "git restore overwrite",
             )
 
-    return None
+    return _confirmed_asks(asks)

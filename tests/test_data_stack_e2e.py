@@ -1,19 +1,15 @@
-"""TK-43: data-stack E2E on shim executables (tmp PATH, no network).
+"""Data-stack CLI checks with synthetic data and test-only executables."""
 
-DoD observability: SQL table compaction with column masking, containment
-verification of data fidelity (H-F5: every cell value a substring, row
-count preserved, header preserved, masked columns excluded), bq/terraform/
-redis/dbt paths, hook ask/allow decisions, T1 reds on data-credential
-files, exit codes, and the redaction -> compression -> truncate order.
-"""
-
+import csv
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTX = os.path.join(ROOT, "actx")
@@ -57,6 +53,9 @@ EDGE_ROWS = [
     ["6", "+---+", "frame-like"],        # value that looks like a frame
     ["6", "+---+", "frame-like"],        # duplicate row: no dedup allowed
     ["id", "label", "note"],             # header == value
+    ["8", "x,y", "z"],
+    ["9", "x", "y,z"],
+    ["10", "  padded ", "NULL"],
 ]
 
 SECRET_HEADERS = ["id", "username", "password", "api_key"]
@@ -66,44 +65,14 @@ SECRET_ROWS = [
 ]
 
 
-def assert_containment(testcase, headers, rows, output, masked_columns=()):
-    """H-F5 containment check, in code: (a) every original cell value is a
-    substring of the output; (b) the data-row count is preserved; (c) the
-    header is preserved; (d) masked secret columns are excluded by header."""
-    masked_indexes = {headers.index(name) for name in masked_columns}
-    for r, row in enumerate(rows):
-        for c, value in enumerate(row):
-            if not value:
-                continue  # empty cells: covered by the row-count check
-            if c in masked_indexes:
-                testcase.assertNotIn(value, output, (r, c, value))
-            else:
-                testcase.assertIn(value, output, (r, c, value))
-    header_line = ",".join(headers)
-    testcase.assertIn(header_line, output)  # (c) header preserved
-    lines = [line for line in output.splitlines() if line.strip()]
-    non_header = [
-        line
-        for line in lines
-        if line != header_line and not line.startswith("(")
-    ]
-    # Data rows textually equal to the header line (the header==value edge)
-    # are the occurrences of header_line beyond the first one.
-    header_like = sum(1 for line in lines if line == header_line) - 1
-    testcase.assertEqual(
-        len(non_header) + max(0, header_like), len(rows), output
-    )  # (b) row count
-
-
 class _ShimTestCase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.bin = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = self.home.name
+        self.enterContext(mock.patch.dict(os.environ, HOME=self.home.name))
         self.marker = os.path.join(self.bin.name, "shim-ran.marker")
 
     def tearDown(self):
-        del os.environ["HOME"]
         self.bin.cleanup()
         self.home.cleanup()
 
@@ -160,47 +129,84 @@ SECRET_TABLE = render_table(SECRET_HEADERS, SECRET_ROWS)
 
 
 class SqlCliShimE2ETests(_ShimTestCase):
-    def test_psql_edge_corpus_compacts_with_full_containment(self):
-        self.install_shim("psql", output=EDGE_TABLE)
-        p = self.run_actx(["psql", "-c", "SELECT * FROM t"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertNotIn("+---+", p.stdout.split("id,label")[0])  # frames gone
-        assert_containment(self, EDGE_HEADERS, EDGE_ROWS, p.stdout)
+    def test_unaligned_headers_mask_on_screen_and_in_copy(self):
+        for head, args, sep, footer in (
+            ("psql", ["-A", "-c", "SELECT * FROM t"], "|", "(1 row)\n"),
+            ("psql", ["-qAF:", "-c", "SELECT * FROM t"], ":", ""),
+            ("psql", ["--csv", "-P", "csv_fieldsep=:", "-c", "SELECT 1"], ":", ""),
+            ("psql", ["--pset=format=unaligned", "-F", "\t", "-c", "SELECT 1"], "\t", ""),
+            ("sqlite3", ["-header", "-list", ":memory:", "SELECT 1"], "|", ""),
+            ("sqlite3", ["-header", "-tabs", ":memory:", "SELECT 1"], "\t", ""),
+        ):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tee:
+                data = (f"label{sep}token_count{sep}password\n"
+                        f"password{sep}007{sep}local-fixture\n{footer}")
+                expected = data.replace("local-fixture", "***")
+                self.install_shim(head, output=data)
+                run = self.run_actx([head, *args], extra_config={
+                    "tee": {"enabled": True, "mode": "always", "min_bytes": 0, "dir": tee},
+                })
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, expected)
+                name, = os.listdir(tee)
+                with open(os.path.join(tee, name), encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle)["stdout"], expected)
 
-    def test_sqlite3_positional_form_compacts(self):
-        self.install_shim("sqlite3", output=EDGE_TABLE)
-        p = self.run_actx(["sqlite3", "db.sqlite", "SELECT * FROM t"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        assert_containment(self, EDGE_HEADERS, EDGE_ROWS, p.stdout)
+    def test_default_sql_routes_preserve_original_framing_and_cells(self):
+        cases = (
+            ("psql", ["-c", "SELECT * FROM t"]),
+            ("sqlite3", ["db.sqlite", "SELECT * FROM t"]),
+            ("duckdb", ["-c", "SELECT * FROM t"]),
+        )
+        for head, args in cases:
+            with self.subTest(head=head):
+                self.install_shim(head, output=EDGE_TABLE)
+                run = self.run_actx([head, *args])
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, EDGE_TABLE)
 
-    def test_duckdb_c_form_compacts(self):
-        self.install_shim("duckdb", output=EDGE_TABLE)
-        p = self.run_actx(["duckdb", "-c", "SELECT * FROM t"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        assert_containment(self, EDGE_HEADERS, EDGE_ROWS, p.stdout)
-
-    def test_empty_table_marker_preserved(self):
+    def test_empty_table_retains_output(self):
         empty = render_table(["id", "name"], [])
         self.install_shim("psql", output=empty)
-        p = self.run_actx(["psql", "-c", "SELECT 1 WHERE false"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, "id,name\n(0 rows)\n")
+        run = self.run_actx(["psql", "-c", "SELECT 1 WHERE false"])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, empty)
 
-    def test_secret_columns_masked_otherwise_contained(self):
+    def test_sql_screen_and_tee_use_the_same_mask_for_each_route(self):
+        tee = os.path.join(self.home.name, "tee")
         self.install_shim("psql", output=SECRET_TABLE)
-        p = self.run_actx(["psql", "-c", "SELECT * FROM users"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        assert_containment(
-            self,
-            SECRET_HEADERS,
-            SECRET_ROWS,
-            p.stdout,
-            masked_columns=("password", "api_key"),
+        self.install_shim("uv", script="os.execvp(sys.argv[2], sys.argv[2:])\n")
+        expected = SECRET_TABLE
+        for value in ("hunter2", "sk-live-abcdef", "plaintext9", "12345"):
+            expected = expected.replace(value, "***".ljust(len(value)))
+        for prefix in ([], ["run"], ["uv", "run"]):
+            with self.subTest(prefix=prefix):
+                run = self.run_actx(
+                    [*prefix, "psql", "-c", "SELECT * FROM users"],
+                    extra_config={"tee": {"enabled": True, "mode": "always", "dir": tee}},
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, expected)
+        names = os.listdir(tee)
+        self.assertEqual(len(names), 3)
+        for name in names:
+            with open(os.path.join(tee, name), encoding="utf-8") as handle:
+                record = json.load(handle)
+            self.assertEqual(record["stdout"], expected)
+            self.assertEqual(record["stderr"], "")
+
+    @unittest.skipUnless(shutil.which("sqlite3"), "sqlite3 CLI unavailable")
+    def test_real_sqlite_csv_with_header_and_leading_zero_metric(self):
+        query = (
+            "SELECT ' x,y ' AS note, '007' AS token_count, 'local-value' AS password "
+            "UNION ALL SELECT '', '008', NULL"
         )
-        self.assertNotIn("hunter2", p.stdout)
-        self.assertNotIn("sk-live-abcdef", p.stdout)
-        self.assertIn("***", p.stdout)
-        self.assertIn("alice", p.stdout)
+        run = self.run_actx(["sqlite3", "-header", "-csv", ":memory:", query])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(
+            list(csv.reader(run.stdout.splitlines())),
+            [["note", "token_count", "password"], [" x,y ", "007", "***"], ["", "008", ""]],
+        )
 
     def test_unframed_output_is_raw_passthrough_at_command_level(self):
         # DoD (д): сомнение -> raw, tested at COMMAND level: psql default
@@ -234,34 +240,23 @@ class SqlCliShimE2ETests(_ShimTestCase):
         self.assertLess(elapsed, 3.0)
         self.assertFalse(os.path.exists(self.marker))
 
-    def test_redaction_compression_truncate_order(self):
-        # DoD (г): secret cells + a long table through `actx run` (the
-        # generic path, the only one with all three stages): value masking
-        # first (TK-61 C1: `password=hunter2` -> `password=‹masked›`, the
-        # header column name is content and stays), then the lossless
-        # collapse, then the explicit truncation marker - and the tail
-        # values beyond the marker survive.
-        rows = [["%d" % i, "value-%d" % i, "note"] for i in range(250)]
-        rows[7][2] = "password=hunter2"
-        rows[8][2] = "password=hunter2"
+    def test_failed_tee_keeps_the_complete_masked_output(self):
+        blocker = os.path.join(self.home.name, "not-a-directory")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("block tee creation")
+        rows = [[str(i), "value-%d" % i, "local-value"] for i in range(250)]
         table = render_table(["id", "name", "password"], rows)
         self.install_shim("psql", output=table)
-        p = self.run_actx(
+        run = self.run_actx(
             ["run", "psql", "-c", "SELECT * FROM users"],
-            extra_config={"truncate": {"max_lines": 50, "max_line_chars": 300}},
+            extra_config={
+                "tee": {"enabled": True, "mode": "always", "dir": os.path.join(blocker, "tee")},
+                "truncate": {"max_lines": 2, "max_line_chars": 16},
+            },
         )
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("truncated:", p.stdout)  # marker preserved
-        self.assertIn("value-249", p.stdout)  # tail value beyond the marker
-        self.assertIn("value-0", p.stdout)  # head value
-        # Masking ran BEFORE the cap: the secret values are gone, their
-        # rows and the header stay. (A secret VALUE in a bare cell, with no
-        # key/value form, would survive this generic path - the documented
-        # Q2 gap; column-level masking is the compact data path, covered by
-        # test_secret_columns_masked_otherwise_contained.)
-        self.assertNotIn("hunter2", p.stdout)
-        self.assertIn("password=‹masked›", p.stdout)
-        self.assertIn("| password", p.stdout)  # header column name (content)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, table.replace("local-value", "***        "))
+        self.assertIn("tee write failed", run.stderr)
 
 
 class BqShimE2ETests(_ShimTestCase):
@@ -271,7 +266,7 @@ class BqShimE2ETests(_ShimTestCase):
         self.install_shim("bq", output=payload)
         p = self.run_actx(["bq", "--format=json", "ls", "mydataset"])
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, payload + "\n")
+        self.assertEqual(p.stdout, payload)
 
     def test_query_dry_run_compacts_text(self):
         output = "Query successfully validated. Assuming the tables are not modified, running this query will process 123 bytes of data.\n"
@@ -366,14 +361,11 @@ class DbtShimE2ETests(_ShimTestCase):
 20:35:01  Done. PASS=1 WARN=0 ERROR=1 SKIP=0 TOTAL=2
 """
 
-    def test_run_compacts_failures_only(self):
+    def test_run_preserves_report_totals_and_failure_location(self):
         self.install_shim("dbt", output=self.OUTPUT)
         p = self.run_actx(["dbt", "run"])
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("ERROR creating sql view model", p.stdout)
-        self.assertIn("1 failed, 1 passed", p.stdout)
-        self.assertNotIn("OK created", p.stdout)
-        self.assertNotIn("Running with dbt", p.stdout)
+        self.assertEqual(p.stdout, self.OUTPUT)
 
     def test_hook_deps_asks_t5(self):
         # The TK-51 matrix row is live now that the dbt head ships (E5).

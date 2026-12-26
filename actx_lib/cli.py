@@ -1,9 +1,12 @@
+import codecs
+import io
 import os
 import sys
+from contextlib import redirect_stderr, redirect_stdout
 
 import actx_lib.rewriter as rewriter
 
-VERSION = "actx 2.20.0"
+VERSION = "actx 2.21.0"
 
 USAGE = """usage: actx [--raw] [--ultra-compact] [-v|-vv|-vvv] <command> [args...]
 
@@ -148,15 +151,17 @@ def _run(args, raw):
     if mode is None and rest is None:
         return 1
 
-    cfg = config.load()
+    cfg = _load_run_config(config, runner)
     tracking.set_enabled(tracking.configured_enabled(cfg))
     tracking.set_retention_days(tracking.configured_retention_days(cfg))
 
     if mode is None:
-        if raw:
-            return runner.run_passthrough(rest)
-        if _bypass_requested(rest[0], cfg):
-            return runner.run_passthrough(rest)
+        if raw or _bypass_requested(rest[0], cfg):
+            return runner.run_passthrough(rest, cfg)
+        if runner.machine_requested(rest):
+            return runner.run_machine(rest, cfg)
+        if rewriter.output_class(rest) == "content":
+            return runner.run_content(rest, cfg)
         return runner.run(rest, cfg)
 
     if not rest:
@@ -241,12 +246,14 @@ def main(argv):
     return _guarded_dispatch(command, args, raw, ultra)
 
 
-def _discard_stdout():
-    """After EPIPE: point fd 1 at /dev/null so the interpreter's exit-time
-    flush of buffered output cannot fail a second time."""
+def _discard_stream(stream):
+    """Avoid a second EPIPE during Python's exit-time flush."""
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
     except (OSError, ValueError):
         pass
 
@@ -256,6 +263,46 @@ def _command_argv(command, args):
     if command == "run":
         return _parse_run_args(args)[1] or None
     return [command] + args
+
+
+class _MeasuredStream:
+    """Forward existing output writes and count bytes in both pipe layers."""
+
+    def __init__(self, stream, *, binary=False):
+        self.stream = stream
+        self.binary = binary
+        self.written = 0
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        errors = getattr(stream, "errors", None) or "surrogateescape"
+        self.encoder = None if binary else codecs.getincrementalencoder(encoding)(errors)
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            self.buffer = _MeasuredStream(buffer, binary=True)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    @property
+    def total(self):
+        buffer = getattr(self, "buffer", None)
+        return self.written + (buffer.written if buffer is not None else 0)
+
+    def write(self, data):
+        written = self.stream.write(data)
+        if written:
+            self.written += written if self.binary else len(self.encoder.encode(data[:written]))
+        return written
+
+
+def _load_run_config(config, runner):
+    # A config warning belongs to the CLI diagnostics channel. Hold it
+    # until the command's stderr format is known.
+    diagnostic = io.StringIO()
+    try:
+        with redirect_stderr(diagnostic):
+            return config.load()
+    finally:
+        runner.queue_diagnostic(diagnostic.getvalue())
 
 
 def _guarded_dispatch(command, args, raw, ultra):
@@ -270,23 +317,39 @@ def _guarded_dispatch(command, args, raw, ultra):
     from actx_lib import runner
 
     runner._STATE.reset()
+    runner._STATE.measuring = True
+    stdout = _MeasuredStream(sys.stdout)
+    stderr = _MeasuredStream(sys.stderr)
     try:
-        code = _dispatch_command(command, args, raw, ultra)
-        sys.stdout.flush()
-        return code
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = _dispatch_command(command, args, raw, ultra)
+            except BrokenPipeError:
+                raise
+            except KeyboardInterrupt:
+                return 130
+            except Exception as exc:
+                runner.queue_diagnostic("[actx] internal error: %s" % type(exc).__name__)
+                cmd = _command_argv(command, args)
+                result = runner._STATE.result
+                if result is not None and (stdout.total or stderr.total):
+                    return result.returncode
+                code = runner.recover(cmd) if cmd else 1
+            runner.flush_diagnostics()
+            stdout.flush()
+            stderr.flush()
+            runner.finish_delivery(stdout.total + stderr.total)
+            return code
     except BrokenPipeError:
-        _discard_stdout()
+        _discard_stream(sys.stdout)
+        _discard_stream(sys.stderr)
         result = runner._STATE.result
         return result.returncode if result is not None else 141
-    except KeyboardInterrupt:
-        return 130
-    except Exception as exc:
-        try:
-            print("[actx] internal error: %s" % type(exc).__name__, file=sys.stderr)
-            cmd = _command_argv(command, args)
-            return runner.recover(cmd) if cmd else 1
-        except Exception:
-            return 1
+    except Exception:
+        result = runner._STATE.result
+        return result.returncode if result is not None else 1
+    finally:
+        runner._STATE.measuring = False
 
 
 def _dispatch_command(command, args, raw, ultra):
@@ -297,14 +360,13 @@ def _dispatch_command(command, args, raw, ultra):
     from actx_lib import runner
     from actx_lib import tracking
 
-    cfg = config.load()
+    cfg = _load_run_config(config, runner)
     tracking.set_enabled(tracking.configured_enabled(cfg))
     tracking.set_retention_days(tracking.configured_retention_days(cfg))
 
-    if raw:
-        return runner.run_passthrough([command] + args)
-    if _bypass_requested(command, cfg):
-        return runner.run_passthrough([command] + args)
+    argv = [command] + args
+    if raw or _bypass_requested(command, cfg):
+        return runner.run_passthrough(argv, cfg)
 
     from actx_lib import cli_families
     from actx_lib.filters import REGISTRY
@@ -315,7 +377,6 @@ def _dispatch_command(command, args, raw, ultra):
     # heads execute the original argv (head token included); a summary
     # head written as a path never reaches a REGISTRY filter (those
     # rebuild argv from a literal name). Fail open to the content path.
-    argv = [command] + args
     try:
         head = cli_families.head_key(command)
         output = rewriter.output_class(argv)
@@ -323,6 +384,10 @@ def _dispatch_command(command, args, raw, ultra):
         return runner.run_content(argv, cfg)
     if output == "content":
         return runner.run_content(argv, cfg)
+    if output is not None and runner.machine_requested(argv):
+        if command == "git" and args[:1] == ["status"]:
+            return runner.run_passthrough(argv, cfg)
+        return runner.run_machine(argv, cfg)
     if output == "log":
         return runner.run_lossless(argv, cfg, cap=False, stderr=True)
     if output == "summary":

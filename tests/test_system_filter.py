@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import subprocess
@@ -70,6 +71,9 @@ class SystemFilterTests(unittest.TestCase):
         # byte kept. The oracle is the ANSI-stripped raw output, checked both
         # in the inherited environment and with BSD ls colour forced (the
         # environment-dependent failure of the old byte-equal assertion).
+        # The ".." row must not change when a concurrent test creates a temp dir.
+        self.addCleanup(self.work.cleanup)
+        self.work = tempfile.TemporaryDirectory(dir=self.work.name)
         self._write("a.txt", "a")
         forced = dict(os.environ, CLICOLOR="1", CLICOLOR_FORCE="1")
         for env in (None, forced):
@@ -98,12 +102,31 @@ class SystemFilterTests(unittest.TestCase):
 
     def test_find_groups_by_directory(self):
         os.makedirs(os.path.join(self.work.name, "sub"))
-        for i in range(30):
-            self._write("sub/f%02d.txt" % i, "x")
+        for i in range(3):
+            self._write("sub/f%02d-%s.txt" % (i, "a" * 70), "x")
         p = self.run_actx("find", ".", "-name", "*.txt")
         self.assertEqual(p.returncode, 0)
-        self.assertIn("./sub (30):", p.stdout)
-        self.assertIn("f00.txt", p.stdout)
+        self.assertIn("./sub (3):", p.stdout)
+        self.assertIn("f00-", p.stdout)
+
+    def test_large_ls_and_find_keep_all_entries_when_forced_tee_fails(self):
+        blocker = os.path.join(self.home.name, "blocker")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("block tee creation")
+        conf = os.path.join(self.home.name, ".config", "actx", "config.json")
+        os.makedirs(os.path.dirname(conf))
+        with open(conf, "w", encoding="utf-8") as handle:
+            json.dump({"tee": {"enabled": False, "dir": os.path.join(blocker, "tee")}}, handle)
+        for index in range(35):
+            self._write("entry-%03d.txt" % index, "x")
+        cases = ((["ls"], ["ls", "-1"]), (["find", "."], ["find", "."]))
+        for argv, raw_argv in cases:
+            with self.subTest(argv=argv):
+                raw = self.run_raw(*raw_argv)
+                run = self.run_actx(*argv)
+                self.assertEqual(run.returncode, raw.returncode)
+                self.assertEqual(run.stdout, raw.stdout)
+                self.assertIn("tee write failed", run.stderr)
 
     def test_grep_quiet_passthrough_empty_stdout(self):
         self._write("f.txt", "match\n")

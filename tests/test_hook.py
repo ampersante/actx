@@ -72,14 +72,14 @@ class HookCliTests(unittest.TestCase):
         self.assertIn("Access to sensitive credential/file '.env' is prohibited", data["reason"])
 
     def test_gemini_run_command_ask(self):
-        payload = gemini_input("run_command", {"CommandLine": "git push --force origin main"})
+        payload = gemini_input("run_command", {"CommandLine": "git push --force origin demo"})
         p = self.run_hook(payload)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
         self.assertEqual(data["decision"], "force_ask")
         self.assertEqual(data["reason"], (
             "actx security gate confirmation required [T6_HIGH_RISK_GIT] "
-            "'git push --force origin main': rewrites remote git history or "
+            "'git push --force origin demo': rewrites remote git history or "
             "refs and can affect what everyone else sees — "
             "Force-pushing to remote git repository requires human confirmation"
         ))
@@ -506,7 +506,7 @@ class HookCliTests(unittest.TestCase):
 MUTATOR = 'git commit -m "probe commit"'
 FALLBACK_MUTATOR = "git commit -m x"
 PUSH = "git push origin main"
-FORCE_PUSH = "git push --force origin main"
+FORCE_PUSH = "git push --force origin demo"
 FORCE_PUSH_REASON = "Force-pushing to remote git repository requires human confirmation"
 GIT_EXPLANATION = ("rewrites remote git history or refs and can affect what "
                    "everyone else sees")
@@ -1470,19 +1470,19 @@ class HumanAskReasonTests(unittest.TestCase):
     def test_truncation_keeps_a_trailing_trigger_visible(self):
         from actx_lib import hook
 
-        command = "echo " + "x" * 120 + " && git push --force origin main"
+        command = "echo " + "x" * 120 + " && git push --force origin demo"
         output = hook.process(hook_input("Bash", {"command": command}))
         output = output["hookSpecificOutput"]
         self.assertEqual(output["permissionDecision"], "ask")
         reason = output["permissionDecisionReason"]
         self.assertIn("…(+47 chars)…", reason)
-        self.assertIn("git push --force origin main", reason)
+        self.assertIn("git push --force origin demo", reason)
         self.assertTrue(reason.endswith("— " + FORCE_PUSH_REASON), reason)
 
     def test_hidden_compound_trigger_is_flagged_and_named_by_the_rule(self):
         from actx_lib import hook
 
-        command = ("echo " + "A" * 65 + " && git push --force origin main"
+        command = ("echo " + "A" * 65 + " && git push --force origin demo"
                    " && echo " + "B" * 65)
         output = hook.process(hook_input("Bash", {"command": command}))
         output = output["hookSpecificOutput"]
@@ -1493,7 +1493,7 @@ class HumanAskReasonTests(unittest.TestCase):
             "'echo "), reason)
         self.assertIn(
             "…(+66 chars, compound command partially shown)…", reason)
-        self.assertNotIn("git push --force origin main", reason)
+        self.assertNotIn("git push --force origin demo", reason)
         self.assertTrue(reason.endswith("— " + FORCE_PUSH_REASON), reason)
 
     def test_embedded_single_quote_stays_inside_the_shlex_boundary(self):
@@ -1545,6 +1545,56 @@ class HumanAskReasonTests(unittest.TestCase):
                 capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout, expected)
+
+
+class CompleteConfirmationHookTests(unittest.TestCase):
+    def test_long_requests_name_every_restriction_without_revealing_arguments(self):
+        from actx_lib import hook
+
+        hidden = "/tmp/private-fixture-" + "x" * 170
+        actions = [
+            f"cargo clean --target-dir {hidden}",
+            "npm install private-package-fixture",
+        ]
+        for sequence in (actions, list(reversed(actions))):
+            command = "; ".join(sequence)
+            payload = hook_input("Bash", {"command": command})
+            for agent, expected in (
+                (None, "ask"), ("codex", "ask"), ("opencode", "ask"), ("pi", "deny"), ("dsh", "ask"),
+            ):
+                with self.subTest(agent=agent, sequence=sequence):
+                    response = hook.process(payload, agent)["hookSpecificOutput"]
+                    self.assertEqual(response["permissionDecision"], expected)
+                    self.assertNotIn("updatedInput", response)
+                    self.assert_complete_message(response["permissionDecisionReason"], hidden)
+            hermes = hook.process(payload, "hermes")
+            self.assertEqual(hermes["action"], "approve")
+            self.assert_complete_message(hermes["message"], hidden)
+            gemini = hook.process(gemini_input("run_command", {"CommandLine": command}))
+            self.assertEqual(gemini["decision"], "force_ask")
+            self.assert_complete_message(gemini["reason"], hidden)
+
+    def assert_complete_message(self, message, hidden):
+        self.assertIn("entire command", message)
+        self.assertIn("[T6_HIGH_RISK_CARGO]", message)
+        self.assertIn("[T5_SUPPLY_CHAIN]", message)
+        self.assertIn("build artifacts", message)
+        self.assertIn("installs packages", message)
+        self.assertIn("character 1 ", message)
+        self.assertNotIn(hidden, message)
+        self.assertNotIn("private-package-fixture", message)
+
+    def test_same_operation_hides_private_config_values_in_full_prompt(self):
+        from actx_lib import hook
+
+        command = "git -c alias.private_fixture=unknown push --force --prune origin HEAD:main"
+        response = hook.process(hook_input("Bash", {"command": command}))["hookSpecificOutput"]
+        self.assertEqual(response["permissionDecision"], "ask")
+        message = response["permissionDecisionReason"]
+        for explanation in ("Git configuration", "Force-pushing", "--prune", "protected branch"):
+            self.assertIn(explanation, message)
+        self.assertNotIn("private_fixture", message)
+        self.assertNotIn("HEAD:main", message)
 
 
 class Tk70PushPerfTests(unittest.TestCase):

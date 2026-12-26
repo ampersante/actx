@@ -129,6 +129,13 @@ ALLOWED_CHANGED_DEFS = {
     # `=`-spelling normalization plus the external-mutation predicates.
     "_T6_NON_CLOUD_ASK_TABLE": "TK-70",
     "_check_high_risk_tools": "TK-70",
+    "_strip_redirection": "TK-87 (avoid regex on ordinary tokens)",
+    "_fast_tokenize": "TK-87 (same POSIX words for simple ASCII input)",
+    "_PROTECTED_PATHS": "TK-77 (protect credential directories)",
+    "_check_exfiltration": "TK-77 (distinguish headers, data, upload and configuration)",
+    "_first_positional": "TK-77 (consume option values before the install verb)",
+    "_check_supply_chain": "TK-77 (validate explicit sources and registries)",
+    "_split_into_chunks": "TK-83 (project text from source-located operations)",
 }
 
 

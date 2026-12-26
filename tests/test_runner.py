@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from actx_lib import tracking
 
@@ -82,15 +83,48 @@ class RunnerCliTests(unittest.TestCase):
             self.assertEqual(record["stdout"], "API_KEY=‹masked›\nplain line\n")
             self.assertNotIn("sk-e2e-secret", json.dumps(record))
 
+    def test_measured_delivery_includes_link_exit_hint_and_config_warning(self):
+        stdout = b"repeat\r\nrepeat\r\nfinal \xff"
+        stderr = b"HTTP 401 Unauthorized\xe2\x80\x94original diagnostic"
+        script = (
+            "import sys; sys.stdout.buffer.write(%r); "
+            "sys.stderr.buffer.write(%r); sys.exit(5)" % (stdout, stderr)
+        )
+        with tempfile.TemporaryDirectory() as home:
+            config_path = os.path.join(home, ".config", "actx", "config.json")
+            os.makedirs(os.path.dirname(config_path))
+            with open(config_path, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "tee": {"enabled": True, "mode": "always"},
+                    "truncate": {"max_lines": "invalid"},
+                }, handle)
+            process = subprocess.run(
+                [ACTX, "run", "python3", "-c", script],
+                capture_output=True,
+                env={**os.environ, "HOME": home, "ACTX_TRACKING": "1"},
+            )
+            self.assertEqual(process.returncode, 5)
+            self.assertEqual(process.stdout, "repeat  [×2]\r\n".encode("utf-8") + b"final \xff")
+            self.assertTrue(process.stderr.startswith(stderr + b"\n"))
+            for notice in (b"[full output: ", b"[exit: 5]", b"[actx] hint: auth error",
+                           b"[actx] config: 'truncate.max_lines'"):
+                self.assertEqual(process.stderr.count(notice), 1, process.stderr)
+            history = os.path.join(home, ".local", "share", "actx", "history.db")
+            conn = sqlite3.connect(history)
+            try:
+                rows = list(conn.execute("SELECT bytes_before, bytes_after FROM calls"))
+            finally:
+                conn.close()
+            self.assertEqual(rows, [
+                (len(stdout) + len(stderr), len(process.stdout) + len(process.stderr)),
+            ])
+
 
 class RecordStoreTextTests(unittest.TestCase):
     def test_store_text_false_writes_empty_command_text(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             tracking.record(["echo", "s3cret-token"], "echo", 10, 5, 0, store_text=False)
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(
             os.path.join(home.name, ".local", "share", "actx", "history.db")
         )

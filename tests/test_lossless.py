@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -21,14 +22,6 @@ class LosslessTransformTests(unittest.TestCase):
 
     def test_strip_ansi(self):
         self.assertEqual(runner._strip_ansi("\x1b[31mred\x1b[0m"), "red")
-
-    def test_cap_explicit_head_tail(self):
-        text = "\n".join(str(i) for i in range(10)) + "\n"
-        out = runner._cap_lines_explicit(text, 4, 300)
-        self.assertIn("0", out)
-        self.assertIn("9", out)
-        self.assertIn("6 lines omitted", out)
-
 
 class LosslessCliTests(unittest.TestCase):
     def setUp(self):
@@ -56,6 +49,40 @@ class LosslessCliTests(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout, "a\na\nb\n")
+
+    def test_cap_boundary_keeps_every_line_inline_with_optional_recovery(self):
+        home = self.home.name
+        work = self.work.name
+        config = os.path.join(home, ".config", "actx", "config.json")
+        tee = os.path.join(home, "tee")
+        os.makedirs(os.path.dirname(config))
+        with open(config, "w", encoding="utf-8") as handle:
+            json.dump({
+                "tee": {"enabled": False, "dir": tee},
+                "truncate": {"max_lines": 4},
+            }, handle)
+        env = {**os.environ, "HOME": home, "PATH": work + os.pathsep + os.environ["PATH"]}
+        tree = os.path.join(work, "tree")
+        for count in (4, 10):
+            with self.subTest(count=count):
+                raw = "".join("entry %d\n" % i for i in range(count))
+                with open(tree, "w", encoding="utf-8") as handle:
+                    handle.write("#!/usr/bin/env python3\nimport sys\nsys.stdout.write(%r)\n" % raw)
+                os.chmod(tree, 0o700)
+                result = subprocess.run(
+                    [ACTX, "tree", "-L", "2"], capture_output=True, text=True,
+                    cwd=work, env=env,
+                )
+                self.assertEqual((result.returncode, result.stdout), (0, raw))
+                if count == 4:
+                    self.assertEqual(result.stderr, "")
+                    self.assertFalse(os.path.exists(tee))
+                else:
+                    name, = os.listdir(tee)
+                    path = os.path.join(tee, name)
+                    self.assertEqual(result.stderr, "[full output: %s]\n" % path)
+                    with open(path, encoding="utf-8") as handle:
+                        self.assertEqual(json.load(handle)["stdout"], raw)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import shlex
 
 from .common import (
     SecurityDecision, _strip_redirection, _unwrap_tokens, _RE_FORK_BOMB,
-    _WRAPPER_COMMANDS,
+    _WRAPPER_COMMANDS, _confirmed_asks, _record_ask,
 )
 from .t1_paths import _protected_home_entries
 
@@ -524,9 +524,8 @@ def _check_destructive_and_persistence(
     words: list[str] | None = None,
     globs: tuple[bool, ...] | None = None,
 ) -> SecurityDecision | None:
-    # words (TK-63): the shell words of the whole command when it is a
-    # single simple command inside the engine's closed grammar, else None;
-    # only then do rm/find/chmod/chown/chgrp targets get the zone verdict.
+    # words come from the closed grammar for the complete simple command
+    # (TK-63), or for a proven independent rm occurrence (TK-83).
     # globs[i]: words[i] ends in an unquoted `*` component.
     # Fork bomb
     if ":" in command and "{" in command and _RE_FORK_BOMB.search(command):
@@ -876,14 +875,14 @@ def _check_find_exec_subcommands(raw_tokens: list[str]) -> SecurityDecision | No
     argument to a known interpreter (`-exec sh {} \\;`) means find would
     execute an unknown discovered file directly - ask (T4) regardless of
     what the recursive re-evaluation of the rest of the clause finds.
-    Multiple clauses: deny on the first one that denies; otherwise ask if
-    any clause asks (REQ-06's "same or a stricter verdict").
+    Multiple clauses: deny on the first one that denies and carry the
+    remaining independent confirmations when no clause denies.
     """
     tokens = _unwrap_tokens(raw_tokens)
     if not tokens or os.path.basename(tokens[0]) != "find":
         return None
 
-    ask_decision: SecurityDecision | None = None
+    asks = []
     i = 1
     n = len(tokens)
     while i < n:
@@ -912,11 +911,12 @@ def _check_find_exec_subcommands(raw_tokens: list[str]) -> SecurityDecision | No
 
         if args:
             if _executes_placeholder(args):
-                ask_decision = ask_decision or SecurityDecision(
+                decision = SecurityDecision(
                     decision="ask",
                     reason="find executes an unknown discovered file directly ('{}' as the executed program)",
                     category="T4_DESTRUCTIVE_MUTATION",
                 )
+                _record_ask(asks, decision, ("find argument", i + 1))
 
             sub_tokens = [t.replace("{}", "actx_find_arg") for t in args]
             # Back-edge (TK-59 STEP-R2): local import avoids a t4_destructive
@@ -928,8 +928,8 @@ def _check_find_exec_subcommands(raw_tokens: list[str]) -> SecurityDecision | No
             if sub_dec.decision == "deny":
                 return sub_dec
             if sub_dec.decision == "ask":
-                ask_decision = ask_decision or sub_dec
+                _record_ask(asks, sub_dec, ("find argument", i + 1))
 
         i = j if terminated else n
 
-    return ask_decision
+    return _confirmed_asks(asks)

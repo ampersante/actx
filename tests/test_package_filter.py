@@ -62,30 +62,22 @@ class PackageParserTests(unittest.TestCase):
         self.assertIn("requests   2.31.0", out)
         self.assertIn("numpy      1.26.4", out)
         self.assertIn("pip        24.0", out)
-        self.assertNotIn("Package", out)
+        self.assertIn("Package    Version\n", out)
         self.assertNotIn("----", out)
 
     def test_pip_outdated_keeps_package_lines(self):
         out = package_filter.compact_pip(PIP_OUTDATED)
         self.assertIn("requests   2.28.0  2.31.0 wheel", out)
         self.assertIn("numpy      1.26.0  1.26.4 wheel", out)
-        self.assertNotIn("Package", out)
+        self.assertIn("Package    Version Latest Type\n", out)
 
-    def test_uv_run_drops_install_lines(self):
+    def test_uv_install_only_drops_spinner(self):
         out = package_filter.compact_uv_run(UV_RUN)
         self.assertIn("hello from child", out)
         self.assertIn("another line", out)
-        self.assertNotIn("Resolved", out)
-        self.assertNotIn("Installed", out)
+        self.assertIn("Resolved 10 packages", out)
+        self.assertIn("Installed 2 packages", out)
         self.assertNotIn("Preparing", out)
-
-    def test_npm_list_keeps_package_names(self):
-        out = package_filter.compact_npm_list(NPM_LIST)
-        self.assertIn("dep-a@1.0.0", out)
-        self.assertIn("dep-b@2.0.0", out)
-        self.assertIn("dep-c@3.0.0", out)
-        self.assertIn("dep-d@4.0.0", out)
-        self.assertNotIn("project@1.0.0", out)
 
     def test_pnpm_list_keeps_package_names(self):
         out = package_filter.compact_pnpm_list(PNPM_LIST)
@@ -94,37 +86,37 @@ class PackageParserTests(unittest.TestCase):
         self.assertIn("dep-b 2.0.0", out)
         self.assertIn("devDependencies:", out)
         self.assertNotIn("Legend:", out)
-        self.assertNotIn("project@1.0.0", out)
+        self.assertIn("project@1.0.0 /path\n", out)
 
-    def test_npm_install_drops_noise(self):
+    def test_npm_install_keeps_warnings_and_package_counts(self):
         raw = "\n".join([
             "npm warn deprecated foo@1.0.0",
             "added 10 packages in 2s",
             "npm notice",
+            "  run `npm fund` for details",
             "ERR! code ERESOLVE",
             "up to date in 1s",
         ])
         out = package_filter.compact_npm_install(raw)
         self.assertIn("ERR! code ERESOLVE", out)
         self.assertIn("up to date in 1s", out)
-        self.assertNotIn("npm warn", out)
-        self.assertNotIn("added 10", out)
-
-    def test_pip_install_keeps_summary(self):
-        raw = "\n".join([
-            "Collecting requests",
-            "Downloading requests-2.31.0.whl",
-            "Installing collected packages: requests",
-            "Successfully installed requests-2.31.0",
-        ])
-        out = package_filter.compact_pip_install(raw)
-        self.assertIn("Installing collected packages: requests", out)
-        self.assertIn("Successfully installed requests-2.31.0", out)
-        self.assertNotIn("Collecting", out)
-        self.assertNotIn("Downloading", out)
+        self.assertIn("npm warn deprecated foo@1.0.0", out)
+        self.assertIn("added 10 packages in 2s", out)
+        self.assertNotIn("for details", out)
 
 
 class PackageExitCodeTests(unittest.TestCase):
+    def test_npm_list_preserves_project_paths_and_diagnostics(self):
+        cmd = ["npm", "list"]
+        stdout = NPM_LIST + "unexpected unindented output\n"
+        stderr = "warning about the root package\n"
+        result = subprocess.CompletedProcess(cmd, 0, stdout, stderr)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("actx_lib.runner.execute", return_value=result):
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = package_filter.run_npm(cmd[1:], CONFIG)
+        self.assertEqual((rc, out.getvalue(), err.getvalue()), (0, stdout, stderr))
+
     def test_pip_preserves_exit_code(self):
         result = subprocess.CompletedProcess(["pip", "list"], 1, PIP_LIST, "")
         out = io.StringIO()
@@ -165,19 +157,19 @@ class PackageFailOpenTests(unittest.TestCase):
         )
         self._assert_raw(rc, out, err)
 
-    def test_uv_fails_open(self):
+    def test_uv_install_fails_open(self):
         rc, out, err = _fail_open(
             package_filter.run_uv,
-            ["run"],
+            ["pip", "install", "x"],
             "actx_lib.filters.package_filter.compact_uv_run",
         )
         self._assert_raw(rc, out, err)
 
-    def test_npm_fails_open(self):
+    def test_npm_install_fails_open(self):
         rc, out, err = _fail_open(
             package_filter.run_npm,
-            ["list"],
-            "actx_lib.filters.package_filter.compact_npm_list",
+            ["install", "x"],
+            "actx_lib.filters.package_filter.compact_npm_install",
         )
         self._assert_raw(rc, out, err)
 

@@ -82,10 +82,52 @@ class GitFilterTests(unittest.TestCase):
         self._init_repo()
         p = self.run_actx("git", "status")
         self.assertEqual(p.returncode, 0)
-        self.assertTrue(
-            p.stdout == "no commits yet\n" or p.stdout.startswith("* "),
-            p.stdout,
-        )
+        self.assertIn(self.git("status", "--porcelain=v1", "--branch").stdout, p.stdout)
+
+    def test_status_preserves_index_worktree_and_detached(self):
+        self._init_repo()
+        for name in ("staged one", "work", "both", "old name"):
+            self._write(name, name + "\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.assertEqual(self.git("checkout", "--detach", "-q").returncode, 0)
+        raw = self.git("status", "--porcelain=v1", "--branch")
+        self.assertIn("HEAD", raw.stdout)
+        self.assertEqual(self.run_actx("git", "status").stdout, raw.stdout)
+        self._write("staged one", "x")
+        self._write("both", "x")
+        self.git("add", ".")
+        self._write("both", "y")
+        self._write("work", "y")
+        self.git("mv", "old name", "new name")
+        for flags in ([], ["--ultra-compact"]):
+            p = self.run_actx(*flags, "git", "status")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            for xy, path in [('M ', 'staged one'), (' M', 'work'), ('MM', 'both'),
+                             ('R ', 'old name')]:
+                self.assertRegex(p.stdout, "(?m)^" + xy + r"[^\n]*(?:\n  )?[^\n]*" + path)
+            self.assertIn("new name", p.stdout)
+
+    def test_status_preserves_success_warning(self):
+        result = subprocess.CompletedProcess(["git"], 0, "## main\n M x\n", "warning: check index\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(git_filter.runner, "execute", return_value=result), \
+                redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.dict(os.environ, HOME=self.home.name):
+            self.assertEqual(git_filter.run(["status"], {}), 0)
+        self.assertEqual(err.getvalue(), result.stderr)
+        self.assertIn("x", out.getvalue())
+
+    def test_log_preserves_requested_detail_and_exit(self):
+        self.assertNotEqual(self.run_actx("git", "log").returncode, 0)
+        self._init_repo()
+        self.git("commit", "--allow-empty", "-m", "subject", "-m", "unique body")
+        for args in ([], ["--oneline"], ["--format=%an|%ad|%b"], ["-1", "--format=%B"],
+                     ["--format=%x1b[31m%s%x1b[0m"], ["--pretty=format:%x1b[32m%s%x1b[0m"]):
+            raw = self.git("log", *args)
+            self.assertEqual(raw.returncode, 0)
+            p = self.run_actx("git", "log", *args)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, raw.stdout, raw.stderr))
 
     # TK-61 C3: git diff is the content class - the command's own bytes
     # (was: a per-file "+N -M" hunk summary with a forced tee on success).
@@ -160,7 +202,7 @@ class GitFilterTests(unittest.TestCase):
         self.git("commit", "-m", "init")
         self._write("f", "a\nb\n")
 
-        raw = self.git("status", "--porcelain=v1")
+        raw = self.git("status", "--porcelain=v1", "--branch")
         config = {
             "tee": {"enabled": False, "mode": "failures", "dir": "~/.local/share/actx/tee"},
             "truncate": {"max_lines": 500, "max_line_chars": 300},

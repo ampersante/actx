@@ -15,6 +15,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr
 
 from actx_lib import cli, cli_families, hang_policy, rewriter, security_gate
@@ -912,13 +913,12 @@ class _ShimTestCase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.bin = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = self.home.name
+        self.enterContext(mock.patch.dict(os.environ, HOME=self.home.name))
         self.marker = os.path.join(self.bin.name, "shim-ran.marker")
 
     def tearDown(self):
         os.environ.pop("ACTX_BYPASS", None)
         os.environ.pop("ACTX_MARKER", None)
-        del os.environ["HOME"]
         self.bin.cleanup()
         self.home.cleanup()
 
@@ -952,6 +952,94 @@ class _ShimTestCase(unittest.TestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(config, handle)
+
+
+class PackageAndTestReportE2ETests(_ShimTestCase):
+    def setUp(self):
+        super().setUp()
+        self.install_shim("uv", "import os, sys\nos.execvp(sys.argv[2], sys.argv[2:])\n")
+        self.write_config({"truncate": {"max_lines": 2, "max_line_chars": 16}})
+
+    def test_pytest_shortens_progress_and_framing_with_diagnostics_inline(self):
+        first = "checks/test_first.py " + "." * 40 + "F [ 67%]\n"
+        second = "checks/test_second.py " + "." * 20 + " [100%]\n"
+        diagnostic = "captured.py " + "." * 20 + " [100%]\n"
+        opening = "=" * 30 + " test session starts " + "=" * 30 + "\n"
+        failure = "=" * 30 + " FAILURES " + "=" * 30 + "\n"
+        totals = "=" * 30 + " 1 failed, 60 passed in 0.40s " + "=" * 30 + "\n"
+        findings = (
+            "checks/test_first.py:14: AssertionError\n"
+            "warning: temporary database config\n"
+            + diagnostic
+        )
+        stderr = "worker note: cleanup deferred\n"
+        stdout = (
+            opening + "collected 61 items\n" + first + second
+            + failure + findings + totals
+        )
+        self.install_shim(
+            "pytest",
+            "import sys\nsys.stdout.write(%r)\nsys.stderr.write(%r)\nsys.exit(1)\n"
+            % (stdout, stderr),
+        )
+        run = self.run_actx(["pytest"])
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(run.stderr, stderr)
+        self.assertEqual(
+            run.stdout,
+            "=== test session starts ===\ncollected 61 items\n"
+            "checks/test_first.py .×40F [ 67%]\n"
+            "checks/test_second.py .×20 [100%]\n"
+            "=== FAILURES ===\n" + findings + "=== 1 failed, 60 passed in 0.40s ===\n",
+        )
+        self.assertLess(len(run.stdout.encode()), len(stdout.encode()))
+
+    def test_npm_json_takes_priority_over_text_list(self):
+        report = {
+            "name": "project",
+            "dependencies": {
+                "pkg": {"version": "1.2.3", "token": "report-secret"},
+                "other": {"version": "4.5.6"},
+            },
+        }
+        diagnostic = {"kind": "notice", "token": "diagnostic-secret"}
+        stdout = json.dumps(report, indent=2) + "\n"
+        stderr = json.dumps(diagnostic, indent=2) + "\n"
+        self.install_shim(
+            "npm",
+            "import sys\nassert sys.argv[1:] == ['list', '--json']\n"
+            "sys.stdout.write(%r)\nsys.stderr.write(%r)\n" % (stdout, stderr),
+        )
+        for prefix in ([], ["run"], ["uv", "run"]):
+            with self.subTest(prefix=prefix):
+                run = self.run_actx([*prefix, "npm", "list", "--json"])
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, stdout.replace("report-secret", "‹masked›"))
+                self.assertEqual(run.stderr, stderr.replace("diagnostic-secret", "‹masked›"))
+                self.assertEqual(list(json.loads(run.stdout)["dependencies"]), ["pkg", "other"])
+
+    def test_go_ndjson_keeps_five_ordered_events_and_failure_location(self):
+        records = [
+            {"Action": "start", "Package": "example.invalid/module"},
+            {"Action": "run", "Test": "TestExample"},
+            {"Action": "output", "Output": "module_test.go:14:9: failure\n"},
+            {"Action": "output", "password": "event-value"},
+            {"Action": "fail", "Elapsed": 0.004},
+        ]
+        stdout = "".join(json.dumps(record) + "\n" for record in records)
+        stderr = stdout.replace("event-value", "second-value")
+        self.install_shim(
+            "go",
+            "import sys\nassert sys.argv[1:] == ['test', '-json', './...']\n"
+            "sys.stdout.write(%r)\nsys.stderr.write(%r)\nsys.exit(7)\n" % (stdout, stderr),
+        )
+        records[3]["password"] = "‹masked›"
+        for prefix in ([], ["run"], ["uv", "run"]):
+            with self.subTest(prefix=prefix):
+                run = self.run_actx([*prefix, "go", "test", "-json", "./..."])
+                self.assertEqual(run.returncode, 7, run.stderr)
+                self.assertEqual([json.loads(line) for line in run.stdout.splitlines()], records)
+                self.assertEqual([json.loads(line) for line in run.stderr.splitlines()], records)
 
 
 class CloudShimE2ETests(_ShimTestCase):

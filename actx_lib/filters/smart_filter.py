@@ -153,9 +153,8 @@ def run(args, config):
 
     cmd = ["cat", file]
     result = runner.execute(cmd)
-    if "�" in (result.stdout or ""):
-        # Undecodable (binary) content: the file's bytes 1:1 instead.
-        return runner.run_passthrough(cmd)
+    if runner.is_binary(result.stdout):
+        return runner.raw_fallback(result, strategy="smart")
     if result.returncode != 0:
         # stdout survives a failing exit (TK-61), then stderr.
         runner.print_lossless_stdout(cmd, result, config)

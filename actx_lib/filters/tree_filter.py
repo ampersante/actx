@@ -5,8 +5,7 @@ import sys
 
 from actx_lib import runner
 
-_MAX_ENTRIES = 200
-_ENTRY_LIMIT = _MAX_ENTRIES - 1  # reserve one output line for the truncation marker
+_TEE_THRESHOLD = 200
 
 
 def _ignored_file(name, patterns):
@@ -62,18 +61,14 @@ def run(args, config):
             print("tree: %s: No such file or directory" % path, file=sys.stderr)
             return 1
         lines = _render(path, ignore_dirs, ignore_files)
-        if len(lines) <= _ENTRY_LIMIT:
-            # Names are file-system data: masked like command output (TK-61).
-            print(runner.mask_text("\n".join(lines)))
-            return 0
-        shown = lines[:_ENTRY_LIMIT]
-        shown.append("... (%d more)" % (len(lines) - _ENTRY_LIMIT))
-        # Entries omitted: the full walk stays recoverable (TK-61).
-        full = subprocess.CompletedProcess(
-            ["tree"] + args, 0, "\n".join(lines) + "\n", ""
+        cmd = ["tree"] + args
+        output = "\n".join(lines) + "\n"
+        result = subprocess.CompletedProcess(cmd, 0, output, "")
+        result.actx_unobserved = True
+        return runner.deliver_listing(
+            cmd, result, None, config, strategy="tree",
+            omitted=len(lines) >= _TEE_THRESHOLD,
         )
-        runner.tee_listing(["tree"] + args, full, "\n".join(shown), config)
-        return 0
     except OSError as exc:
         print("tree: %s" % exc, file=sys.stderr)
         return 1

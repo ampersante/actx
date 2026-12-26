@@ -192,6 +192,24 @@ def _human_ask_message(command, category, reason):
     )
 
 
+def _ask_message(command, decision):
+    confirmations = getattr(decision, "confirmations", ())
+    if len(confirmations) <= 1:
+        return _human_ask_message(command, decision.category, decision.reason)
+
+    lines = [f"{_HUMAN_ASK} for the entire command. Review all {len(confirmations)} restrictions."]
+    for item in confirmations:
+        category = item.decision.category or "security gate"
+        location = ", ".join(f"{kind} {index}" for kind, index in item.operation)
+        where = f" at {location}" if location else ""
+        if category == "T6_GATE_ERROR":
+            reason = "The gate could not finish checking this operation."
+        else:
+            reason = (item.public_reason or _explanation(category, "")).translate(_CONTROL_TO_SPACE)
+        lines.append(f"- [{category}]{where} — {reason}")
+    return "\n".join(lines)
+
+
 def process(text, agent=None):
     try:
         data = json.loads(text)
@@ -241,8 +259,7 @@ def process(text, agent=None):
             if sec_res.decision == "ask":
                 return {
                     "decision": "force_ask",
-                    "reason": _human_ask_message(
-                        command, sec_res.category, sec_res.reason),
+                    "reason": _ask_message(command, sec_res),
                 }
 
         try:
@@ -328,19 +345,23 @@ def process(text, agent=None):
             }
 
         if sec_res.decision == "ask" and policy["ask_as_deny"]:
+            if len(getattr(sec_res, "confirmations", ())) > 1:
+                reason = f"actx security gate ({agent}: no confirmation channel)\n{_ask_message(command, sec_res)}"
+            else:
+                reason = _gate_reason(
+                    f"actx security gate ({agent}: no confirmation channel)",
+                    sec_res.category, sec_res.reason,
+                )
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": _gate_reason(
-                        f"actx security gate ({agent}: no confirmation channel)",
-                        sec_res.category, sec_res.reason),
+                    "permissionDecisionReason": reason,
                 }
             }
 
         if sec_res.decision == "ask":
-            message = _human_ask_message(
-                command, sec_res.category, sec_res.reason)
+            message = _ask_message(command, sec_res)
             if output == "hermes":
                 return {"action": "approve", "message": message}
             return {

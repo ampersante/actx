@@ -34,7 +34,6 @@ from actx_lib.filters import (
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTX = os.path.join(ROOT, "actx")
-FFFD = "�".encode("utf-8")
 BASE_PATH = "/usr/bin:/bin"
 
 
@@ -200,15 +199,15 @@ class NonUtf8OutputTests(_Scratch):
         with open(files[0], encoding="utf-8") as handle:
             record = json.load(handle)
         self.assertEqual(record["exit_code"], 3)
-        self.assertIn("a�b", record["stdout"])
-        self.assertIn("e�r", record["stderr"])
+        self.assertEqual(record["stdout"].encode("utf-8", "surrogateescape"), b"a\xffb\n")
+        self.assertEqual(record["stderr"].encode("utf-8", "surrogateescape"), b"e\xffr\n")
 
     def test_run(self):
         self.tool("t", self.BODY)
         p = self.actx("run", "t")
         self.assert_clean(p)
-        self.assertIn(b"a" + FFFD + b"b", p.stdout)
-        self.assertIn(b"e" + FFFD + b"r", p.stderr)
+        self.assertEqual(p.stdout, b"a\xffb\n")
+        self.assertTrue(p.stderr.startswith(b"e\xffr\n"), p.stderr)
         self.assertEqual(self.tracking_rows(), 1)
         self.assert_tee()
 
@@ -216,8 +215,8 @@ class NonUtf8OutputTests(_Scratch):
         self.tool("ruff", self.BODY)
         p = self.actx("ruff", "check", ".")
         self.assert_clean(p)
-        self.assertIn(b"a" + FFFD + b"b", p.stdout)
-        self.assertIn(b"e" + FFFD + b"r", p.stderr)
+        self.assertEqual(p.stdout, b"a\xffb\n")
+        self.assertTrue(p.stderr.startswith(b"e\xffr\n"), p.stderr)
         self.assertEqual(self.tracking_rows(), 1)
         self.assert_tee()
 
@@ -225,7 +224,7 @@ class NonUtf8OutputTests(_Scratch):
         self.tool("t", self.BODY)
         p = self.actx("run", "--digest", "t")
         self.assert_clean(p)
-        self.assertIn(b"a" + FFFD + b"b", p.stdout)
+        self.assertEqual(p.stdout, b"a\xffb\n")
         self.assertEqual(self.tracking_rows(), 1)
 
     def test_run_errors(self):
@@ -233,7 +232,7 @@ class NonUtf8OutputTests(_Scratch):
         p = self.actx("run", "--errors", "t")
         self.assert_clean(p)
         self.assertEqual(p.stdout, b"")
-        self.assertIn(b"e" + FFFD + b"r", p.stderr)
+        self.assertEqual(p.stderr, b"e\xffr\n")
         self.assertEqual(self.tracking_rows(), 1)
 
 
@@ -289,6 +288,7 @@ class StderrOnSuccessTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, HOME=self._tmp.name))
         self.tee_dir = os.path.join(self._tmp.name, "tee")
 
     def run_pip(self, stderr, tee=None, rc=0):
@@ -312,7 +312,7 @@ class StderrOnSuccessTests(unittest.TestCase):
         return "\n".join(lines) + "\n"
 
     def hint_lines(self, err):
-        return [l for l in err.splitlines() if "stderr lines hidden" in l]
+        return [line for line in err.splitlines() if line.startswith("[full output: ")]
 
     def test_short_stderr_whole(self):
         stderr = "".join("note %d\n" % i for i in range(5))
@@ -321,22 +321,14 @@ class StderrOnSuccessTests(unittest.TestCase):
         self.assertIn("Successfully installed", out)
         self.assertEqual(err, stderr)
 
-    def test_long_stderr_significant_lines_and_one_hint(self):
+    def test_long_stderr_keeps_every_line_and_one_link(self):
         stderr = self.long_stderr()
         tee = {"enabled": True, "mode": "failures", "dir": self.tee_dir}
         rc, out, err = self.run_pip(stderr, tee)
         self.assertEqual(rc, 0)
-        self.assertIn("warning: x\n", err)
-        self.assertIn("https://github.com/o/r/pull/1\n", err)
-        self.assertNotIn("progress 7\n", err)
-        hints = self.hint_lines(err)
-        self.assertEqual(len(hints), 1, err)
         files = self.files()
         self.assertEqual(len(files), 1, files)
-        self.assertEqual(
-            hints[0], "[actx] 198 stderr lines hidden; full output: %s" % files[0]
-        )
-        self.assertNotIn("[full output:", err)
+        self.assertEqual(err, stderr + "[full output: %s]\n" % files[0])
         with open(files[0], encoding="utf-8") as handle:
             record = json.load(handle)
         self.assertEqual(record["stderr"], stderr)
@@ -349,7 +341,8 @@ class StderrOnSuccessTests(unittest.TestCase):
         tee = {"enabled": True, "dir": os.path.join(blocker, "tee")}
         rc, out, err = self.run_pip(stderr, tee)
         self.assertEqual(rc, 0)
-        self.assertIn(stderr, err)
+        self.assertTrue(err.startswith(stderr), err)
+        self.assertEqual(err.count("[actx] tee write failed:"), 1)
         self.assertEqual(self.hint_lines(err), [])
 
     def test_stderr_over_stream_limit_whole(self):
@@ -368,7 +361,6 @@ class StderrOnSuccessTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.files()), 1, self.files())
         self.assertEqual(len(self.hint_lines(err)), 1)
-        self.assertNotIn("[full output:", err)
 
     def test_failures_mode_green_is_silent(self):
         result = subprocess.CompletedProcess(
@@ -731,9 +723,17 @@ class ProcessLifecycleTests(_Scratch):
 
     def test_error_after_spawn_text_result_emitted_once(self):
         self.tool("c", self.counting("printf 'out-line token=abc123\\n'\nexit 4\n"))
-        boom = mock.patch(
-            "actx_lib.user_filter.load", side_effect=RuntimeError("boom")
-        )
+        publish = runner._publish
+        called = False
+
+        def flaky(*args, **kwargs):
+            nonlocal called
+            if not called:
+                called = True
+                raise RuntimeError("boom")
+            return publish(*args, **kwargs)
+
+        boom = mock.patch.object(runner, "_publish", side_effect=flaky)
         rc, out, err = self.main_inproc(["run", "c"], boom)
         self.assertEqual(rc, 4, err)
         self.assertEqual(out.count(b"out-line"), 1, out)

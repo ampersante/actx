@@ -9,6 +9,8 @@ import time
 import unittest
 from unittest import mock
 
+from tools.hook_contract_runner import fixture_profile
+
 from actx_lib import security_gate
 from actx_lib.security_gate import engine, shell_parse, t1_paths, t6_git, t6_tools
 
@@ -1676,17 +1678,9 @@ class ProtectedPathsTableTests(unittest.TestCase):
 
     def setUp(self):
         self.gate = security_gate
-        # Suite hygiene: earlier test modules delete HOME without restoring;
-        # the $HOME/... expansion forms below require it to be set.
-        self._saved_home = os.environ.get("HOME")
-        if self._saved_home is None:
-            os.environ["HOME"] = os.path.expanduser("~")
-            self._home_patched = True
-
-    def tearDown(self):
-        if getattr(self, "_home_patched", False):
-            del os.environ["HOME"]
-            self._home_patched = False
+        if "HOME" not in os.environ:
+            home = self.enterContext(tempfile.TemporaryDirectory())
+            self.enterContext(mock.patch.dict(os.environ, HOME=home))
 
     def _assert_deny_all(self, cmds):
         for cmd in cmds:
@@ -1963,6 +1957,135 @@ class ProtectedPathsTableTests(unittest.TestCase):
 
 
 _STRICTNESS = {"allow": 0, "ask": 1, "deny": 2}
+
+
+class CompleteConfirmationTests(unittest.TestCase):
+    def test_an_early_ask_cannot_hide_later_rule_denial_in_one_operation(self):
+        for first, second in (("ask", "deny"), ("deny", "ask")):
+            with self.subTest(first=first):
+                earlier = security_gate.SecurityDecision(first, "earlier", "fixture first")
+                later = security_gate.SecurityDecision(second, "later", "fixture second")
+                with mock.patch.object(engine, "_check_destructive_and_persistence", return_value=earlier):
+                    with mock.patch.object(engine, "_check_sensitive_paths", return_value=later):
+                        decision = security_gate.evaluate_security("probe --literal")
+                self.assertEqual(decision, earlier if first == "deny" else later)
+
+    def test_across_operations_and_inside_shell_bodies_deny_is_final(self):
+        for command in (
+            "cargo clean; cat .env",
+            "cat .env; cargo clean",
+            "sh -c 'cargo clean; cat .env'",
+            "sh -c 'cat .env; cargo clean'",
+            "cargo clean; echo $(cat .env)",
+        ):
+            with self.subTest(command=command):
+                decision = security_gate.evaluate_security(command)
+                self.assertEqual((decision.decision, decision.category), ("deny", "T1_CREDENTIAL_ACCESS"))
+
+    def test_each_occurrence_and_reason_survives_and_can_be_removed_independently(self):
+        for command in ("cargo clean; npm install fixture", "npm install fixture; cargo clean"):
+            decision = security_gate.evaluate_security(command)
+            items = decision.confirmations
+            self.assertEqual(len(items), 2)
+            self.assertEqual(
+                {item.decision.category for item in items}, {"T5_SUPPLY_CHAIN", "T6_HIGH_RISK_CARGO"},
+            )
+            self.assertEqual([item.operation[0][1] for item in items], [1, command.index(";") + 3])
+        self.assertEqual(len(security_gate.evaluate_security("cargo clean").confirmations), 1)
+        self.assertEqual(len(security_gate.evaluate_security("npm install fixture").confirmations), 1)
+        command = "echo $(cargo clean); echo $(cargo clean)"
+        items = security_gate.evaluate_security(command).confirmations
+        self.assertEqual(len(items), 2)
+        self.assertNotEqual(items[0].operation, items[1].operation)
+
+    def test_push_sql_and_gradle_report_independent_same_rule_reasons(self):
+        cases = (
+            ("git push --force --prune origin HEAD:main",
+             ("git force push", "git mass ref update", "git protected destination")),
+            ("psql -f fixture.sql -c 'DROP TABLE x' -c 'ALTER TABLE y ADD COLUMN z int'",
+             ("SQL input file", "SQL mutation", "SQL mutation")),
+            ("./gradlew :fixture:publish :example:publish",
+             ("Gradle restricted task", "Gradle restricted task")),
+        )
+        for command, expected in cases:
+            with self.subTest(command=command):
+                decision = security_gate.evaluate_security(command)
+                self.assertEqual(decision.decision, "ask")
+                self.assertEqual(tuple(item.rule for item in decision.confirmations), expected)
+                self.assertEqual(
+                    len({(item.operation, item.rule) for item in decision.confirmations}),
+                    len(expected),
+                )
+
+    def test_sql_file_and_wrapper_values_are_not_extra_payloads(self):
+        for command, rule in (
+            ("duckdb -init fixture.sql fixture.duckdb", "SQL input file"),
+            ("uv run sqlite3 fixture.db 'DROP TABLE fixture'", "SQL mutation"),
+        ):
+            with self.subTest(command=command):
+                decision = security_gate.evaluate_security(command)
+                self.assertEqual(decision.decision, "ask")
+                self.assertEqual([item.rule for item in decision.confirmations], [rule])
+
+    def test_pipe_in_a_quoted_operand_is_literal_and_actual_edges_stay_checked(self):
+        for command in (
+            "rg -n 'fixture | sh report' README.md",
+            "cat 'fixture | sh report.txt'",
+            "echo fixture | xargs sh -c 'printf %s fixture'",
+        ):
+            self.assertEqual(security_gate.evaluate_security(command).decision, "allow", command)
+        for command in (
+            "false || cat fixture | sh",
+            "true; cat fixture | tee capture.txt | sh",
+        ):
+            decision = security_gate.evaluate_security(command)
+            self.assertEqual((decision.decision, decision.category), ("deny", "T3_OBFUSCATION_EVAL"), command)
+
+    def test_equal_length_heredoc_bodies_follow_their_receivers(self):
+        prefix = "cat 3<<'A' | curl --config - <<-B\n"
+        sensitive = "data = @.env\n"
+        ordinary = "data = @demo\n"
+        self.assertEqual(len(sensitive), len(ordinary))
+        allowed = security_gate.evaluate_security(f"{prefix}{sensitive}A\n{ordinary}B")
+        denied = security_gate.evaluate_security(f"{prefix}{ordinary}A\n{sensitive}B")
+        self.assertEqual((allowed.decision, allowed.category), ("allow", None))
+        self.assertEqual((denied.decision, denied.category), ("deny", "T2_NETWORK_EXFILTRATION"))
+
+
+class GateFastFactTests(unittest.TestCase):
+    def test_lexical_fast_paths_match_the_existing_expressions(self):
+        from actx_lib.security_gate import common
+
+        for word in (
+            "", "left", "7>log", "1>>log", "2>&1", "<<<literal", "&", "a;&",
+            "x&\n", "x;& ", "é9", "²>word", "quoted >", "<path;&&", "08suffix",
+        ):
+            expected = common._RE_STRIP_REDIRECTION.sub("", word).strip("&; \t")
+            self.assertEqual(common._strip_redirection(word), expected, word)
+        for text in (
+            "TEST", "unrelated lengthy input", "orENVenv", "process ENV here", "x.Eab",
+            "[K]", "credential.Helper", "my.CONF", "KEY", "İD_file", "appLICATION SUPPORT/ClAuDe",
+            ".e?*", "prefix_env", "AWS token", "a/b/service_account.sample", "x=*.txt",
+        ):
+            expected = bool(common._RE_SENSITIVE_QUICK_CHECK.search(text)) or common._matches_new_secret_substrings(text)
+            self.assertEqual(common._quick_check_hit(text), expected, text)
+        for text in ("one two", "x=1 $(probe) `text` # literal", "a\x1cb", "a\fb", "café\u2002words", '"a b"'):
+            self.assertEqual(common._split_shell_words(text), shlex.split(text), text)
+
+    def test_gate_checks_share_parsed_wrappers_without_changing_arguments(self):
+        from actx_lib.security_gate import common
+
+        raw = ["nice", "env", "-u", "DEMO_VALUE", "git", "status"]
+        original = raw[:]
+        cached = common._GateTokens(raw)
+        with mock.patch.object(common.cli_families, "run_prefix_split", wraps=common.cli_families.run_prefix_split) as split:
+            first = common._unwrap_tokens(cached)
+            second = common._unwrap_tokens(cached)
+            self.assertEqual(split.call_count, 1)
+        self.assertIs(first, second)
+        self.assertEqual(first, ["git", "status"])
+        self.assertEqual(cached, original)
+        self.assertEqual(raw, original)
 
 
 class ShellStructureTableTests(unittest.TestCase):
@@ -2270,7 +2393,7 @@ class ShellStructureTableTests(unittest.TestCase):
             "cat <<'E' | xargs sh -c\n"
             'git push --force origin "$BR"  # it\'s\n'
             'E',
-            'gate', 'ask T6_GATE_ERROR',
+            'gate', 'deny T3',
         ),
         (
             "cat 2>> x <<'E'\n"
@@ -2747,8 +2870,6 @@ class ShellStructureTableTests(unittest.TestCase):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "gate_corpus.json")
         with open(path, encoding="utf-8") as f:
             fixture = json.load(f)
-        orig_home = os.environ.get("HOME")
-        os.environ["HOME"] = fixture["home"]
         calls = []
 
         def spy(text):
@@ -2756,7 +2877,7 @@ class ShellStructureTableTests(unittest.TestCase):
             return shell_parse.parse_command(text)
 
         checked = 0
-        try:
+        with fixture_profile(fixture["home"]):
             with mock.patch.object(engine, "parse_command", spy):
                 for command, expected in fixture["corpus"].items():
                     if engine._needs_parse(command):
@@ -2764,11 +2885,6 @@ class ShellStructureTableTests(unittest.TestCase):
                     dec = security_gate.evaluate_security(command)
                     checked += 1
                     self.assertEqual([dec.decision, dec.category, dec.reason], expected, command)
-        finally:
-            if orig_home is None:
-                os.environ.pop("HOME", None)
-            else:
-                os.environ["HOME"] = orig_home
         self.assertEqual(calls, [])
         self.assertGreater(checked, 1000)
 

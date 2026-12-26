@@ -871,14 +871,26 @@ def _format_spans(text, lowered):
     return spans
 
 
-def _mask(text):
+def has_multiline_token(text):
+    """Check the entire matched signature, including delimiters around a body."""
     lowered = text.lower()
-    spans = _format_spans(text, lowered) + _key_spans(text, lowered)
-    if not spans:
-        return text
+    return any(
+        "\n" in match[0]
+        for row, regex in zip(_FORMAT_ROWS, _FORMAT_RES)
+        if any(needle in lowered for needle in row[2])
+        for match in regex.finditer(text)
+    )
+
+
+def mask_spans(text):
+    """Return non-overlapping (start, end, replacement) spans in source order."""
+    lowered = text.lower()
+    spans = _format_spans(text, lowered)
+    # A key needs a literal separator or a dash introducing a flag.
+    # Token formats above are still checked in separator-free output.
+    if ":" in text or "=" in text or "-" in text:
+        spans.extend(_key_spans(text, lowered))
     spans.sort(key=lambda span: (span[0], -span[1]))
-    out = []
-    pos = 0
     current = None
     for start, end, replacement in spans:
         if current is not None and start < current[1]:
@@ -886,13 +898,26 @@ def _mask(text):
                 current[1] = end  # overlap: union, outer replacement kept
             continue
         if current is not None:
-            out.append(text[pos:current[0]])
-            out.append(current[2])
-            pos = current[1]
+            yield tuple(current)
         current = [start, end, replacement]
-    out.append(text[pos:current[0]])
-    out.append(current[2])
-    out.append(text[current[1]:])
+    if current is not None:
+        yield tuple(current)
+
+
+def _mask(text, *, separators=None, marker=None):
+    out = []
+    pos = 0
+    for start, end, replacement in mask_spans(text):
+        if separators and not separators.isdisjoint(replacement):
+            if marker is None:
+                raise ValueError("no unambiguous replacement")
+            replacement = marker
+        out.append(text[pos:start])
+        out.append(replacement)
+        pos = end
+    if not out:
+        return text
+    out.append(text[pos:])
     return "".join(out)
 
 
@@ -944,14 +969,18 @@ def withhold_text(text):
         return _WITHHOLD_MARKER % "all"
 
 
-def redact_text(text):
-    """Mask secret values (spans only). Never returns raw text on failure:
-    if masking raises, withhold_text's line-drop fallback is returned."""
+def redact_text(text, *, strict=False, separators=None, marker=None):
+    """Mask secret values in place. Strict callers handle a failed stream
+    themselves, since dropping lines can break a structured format."""
     if not text:
         return text
     try:
+        if separators:
+            return _mask(text, separators=separators, marker=marker)
         return _mask(text)
     except Exception:
+        if strict:
+            raise
         return withhold_text(text)
 
 

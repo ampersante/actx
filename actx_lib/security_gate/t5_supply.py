@@ -1,10 +1,11 @@
 """actx security gate - T5: supply chain & package lifecycle security
 (TK-59 split).
 
-Body unchanged from the pre-split monolith - see tools/ast_identity_check.py.
+TK-77 covers explicit install sources and registry operands.
 """
 
 import os
+import re
 
 from .common import SecurityDecision, _unwrap_tokens
 
@@ -17,13 +18,31 @@ from .common import SecurityDecision, _unwrap_tokens
 # Install-class verbs of the JS package managers (npm/pnpm/yarn/bun):
 # bare `install`, short `i`, tarball/git-URL forms all land here.
 _T5_JS_INSTALL_VERBS = frozenset({"install", "add", "i", "ci", "update", "upgrade"})
+_T5_JS_HEADS = frozenset({"npm", "pnpm", "yarn", "bun", "bun-clean"})
+_T5_NPM_INSTALL_ALIASES = frozenset({
+    "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal",
+})
+_T5_JS_VALUE_OPTIONS = frozenset({
+    "--cache", "--config", "--cwd", "--filter", "--global-dir", "--prefix",
+    "--registry", "-registry", "--store-dir", "--userconfig", "-C", "-F",
+})
+_T5_NPM_VALUE_OPTIONS = _T5_JS_VALUE_OPTIONS | {"--workspace", "-w"}
+_INSECURE_SCHEMES = ("http://", "git://", "git+http://", "git+git://")
+_RE_INSECURE_NAMED_SOURCE = re.compile(
+    r"^[^=]+?@\s*(?:git\+)?(?:http|git)://", re.IGNORECASE,
+)
+_T5_PYTHON_INDEX_OPTIONS = frozenset({
+    "--extra-index-url", "--index-url", "--default-index", "--index",
+    "--find-links", "-i", "-f",
+})
 
 
-def _first_positional(tokens: list[str], start: int = 1):
+def _first_positional(tokens: list[str], start: int = 1, value_options=()):
     """Index of the first non-flag token at/after ``start`` (None when absent)."""
-    for i in range(start, len(tokens)):
-        if not tokens[i].startswith("-"):
-            return i
+    while start < len(tokens):
+        if not tokens[start].startswith("-"):
+            return start
+        start += 2 if tokens[start] in value_options else 1
     return None
 
 
@@ -72,7 +91,7 @@ def _check_supply_chain(command: str, raw_tokens: list[str]) -> SecurityDecision
                 var_upper = var_name.upper()
                 if any(pkg_var in var_upper for pkg_var in ("PIP_INDEX", "PIP_EXTRA", "NPM_CONFIG_REGISTRY", "YARN_REGISTRY")):
                     val_lower = val.lower()
-                    if val_lower.startswith("http://") or val_lower.startswith("git://") or val_lower.startswith("git+http://"):
+                    if val_lower.startswith(_INSECURE_SCHEMES):
                         return SecurityDecision(
                             decision="deny",
                             reason="Configuring unencrypted package index via environment variable is prohibited",
@@ -112,89 +131,62 @@ def _check_supply_chain(command: str, raw_tokens: list[str]) -> SecurityDecision
         if "install" in tokens or "add" in tokens or "ci" in tokens:
             for tok in tokens:
                 tok_lower = tok.lower()
-                if (
-                    tok_lower.startswith("http://")
-                    or tok_lower.startswith("git+http://")
-                    or tok_lower.startswith("git://")
-                    or tok_lower.startswith("git+git://")
-                ):
+                if tok_lower.startswith(_INSECURE_SCHEMES) or _RE_INSECURE_NAMED_SOURCE.match(tok):
                     return SecurityDecision(
                         decision="deny",
                         reason="Installing packages from unencrypted HTTP/git endpoints is prohibited",
                         category="T5_SUPPLY_CHAIN",
                     )
-                if (
-                    tok_lower.startswith("--extra-index-url=http://")
-                    or tok_lower.startswith("--index-url=http://")
-                    or tok_lower.startswith("--default-index=http://")
-                    or tok_lower.startswith("--index=http://")
-                    or tok_lower.startswith("-i=http://")
-                    or tok_lower.startswith("--find-links=http://")
-                    or tok_lower.startswith("-f=http://")
+                option, _, source = tok_lower.partition("=")
+                attached_short_source = tok_lower[2:] if tok[:2] in ("-i", "-f") else ""
+                if (option in _T5_PYTHON_INDEX_OPTIONS and source.startswith(_INSECURE_SCHEMES)) or (
+                    attached_short_source.startswith(_INSECURE_SCHEMES)
                 ):
                     return SecurityDecision(
                         decision="deny",
                         reason="Configuring unencrypted HTTP package index is prohibited",
                         category="T5_SUPPLY_CHAIN",
                     )
-            for idx, tok in enumerate(tokens):
-                if tok in ("--extra-index-url", "--index-url", "--default-index", "--index", "-i", "--find-links", "-f") and idx + 1 < len(tokens):
-                    if tokens[idx + 1].lower().startswith("http://") or tokens[idx + 1].lower().startswith("git://"):
-                        return SecurityDecision(
-                            decision="deny",
-                            reason="Configuring unencrypted HTTP package index is prohibited",
-                            category="T5_SUPPLY_CHAIN",
-                        )
 
-    # Insecure npm/pnpm/yarn install over plain HTTP or unencrypted git
-    if head in ("npm", "pnpm", "yarn"):
-        if "install" in tokens or "add" in tokens or "i" in tokens or "ci" in tokens or "update" in tokens or head == "yarn":
+    # TK-51 requires confirmation for agent-driven installs. Explicit
+    # dry runs keep their existing exception after the insecure-source check.
+    dry_run = "--dry-run" in tokens[1:]
+    if head in _T5_JS_HEADS:
+        value_options = _T5_NPM_VALUE_OPTIONS if head == "npm" else _T5_JS_VALUE_OPTIONS
+        vi = _first_positional(tokens, value_options=value_options)
+        verb = tokens[vi] if vi is not None else None
+        install_verbs = _T5_JS_INSTALL_VERBS
+        if head == "npm":
+            install_verbs = install_verbs | _T5_NPM_INSTALL_ALIASES
+        legacy_install = head in ("npm", "pnpm", "yarn") and (
+            install_verbs.intersection(tokens[1:]) or head == "yarn"
+        )
+        if verb in install_verbs or legacy_install:
             for tok in tokens:
                 tok_lower = tok.lower()
                 if (
-                    tok_lower.startswith("http://")
-                    or tok_lower.startswith("git+http://")
-                    or tok_lower.startswith("git://")
+                    tok_lower.startswith(_INSECURE_SCHEMES)
                     or "@http://" in tok_lower
                     or "@git://" in tok_lower
+                    or _RE_INSECURE_NAMED_SOURCE.match(tok)
                 ):
                     return SecurityDecision(
                         decision="deny",
                         reason="Installing packages from unencrypted HTTP/git endpoints is prohibited",
                         category="T5_SUPPLY_CHAIN",
                     )
-                if tok_lower.startswith("--registry=http://") or tok_lower.startswith("-registry=http://"):
+                option, _, source = tok_lower.partition("=")
+                if option in ("--registry", "-registry") and source.startswith(_INSECURE_SCHEMES):
                     return SecurityDecision(
                         decision="deny",
                         reason="Configuring unencrypted HTTP package registry is prohibited",
                         category="T5_SUPPLY_CHAIN",
                     )
-            for idx, tok in enumerate(tokens):
-                if tok in ("--registry", "-registry") and idx + 1 < len(tokens):
-                    if tokens[idx + 1].lower().startswith("http://") or tokens[idx + 1].lower().startswith("git://"):
-                        return SecurityDecision(
-                            decision="deny",
-                            reason="Configuring unencrypted HTTP package registry is prohibited",
-                            category="T5_SUPPLY_CHAIN",
-                        )
 
-    # ------------------------------------------------------------------
-    # TK-51 always-ask install matrix (user policy 2026-09-05, variant b):
-    # any agent-driven package installation requires human confirmation.
-    # The deny scans above run first, so HTTP endpoints keep denying while
-    # HTTPS tarballs / git URLs land here as "ask". --dry-run installs do
-    # not execute lifecycle scripts and stay allow.
-    # ------------------------------------------------------------------
-    dry_run = "--dry-run" in tokens[1:]
-
-    # JS package managers: npm / pnpm / yarn / bun
-    if head in ("npm", "pnpm", "yarn", "bun"):
-        vi = _first_positional(tokens)
-        verb = tokens[vi] if vi is not None else None
         rest = tokens[vi + 1:] if vi is not None else []
         has_pkg_arg = _first_positional(tokens, vi + 1) is not None if vi is not None else False
 
-        if verb in _T5_JS_INSTALL_VERBS and not dry_run:
+        if verb in install_verbs and not dry_run:
             return SecurityDecision(
                 decision="ask",
                 reason=f"'{head} {verb}' installs packages from a registry; agent-driven installs always require human confirmation",

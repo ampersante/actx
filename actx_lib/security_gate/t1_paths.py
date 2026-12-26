@@ -8,12 +8,14 @@ import functools
 import os
 import posixpath
 import re
-import shlex
 
 from .common import (
     SecurityDecision,
+    _confirmed_asks,
     _matches_new_secret_substrings,
     _quick_check_hit,
+    _record_ask,
+    _split_shell_words,
     _strip_actx_prefix,
     _strip_redirection,
     _unwrap_tokens,
@@ -132,6 +134,7 @@ _ALLOWED_ENV_SUFFIXES = (
 # Clerk, Vercel, Netlify, Supabase, flyctl, SnowSQL, psql, MySQL, Databricks).
 # Adding a new protected path is a one-line data edit.
 _PROTECTED_PATHS = (
+    ("home", "~/.secrets/**"),
     # --- data tool configs holding plaintext credentials ---
     ("basename", ".pgpass"),
     ("basename", ".my.cnf"),
@@ -293,6 +296,11 @@ def _is_sensitive_path(path: str, check_secret_keywords: bool = False) -> bool:
         or base_lower.startswith("x-api-key:")
     ):
         return False
+
+    # Credential directories remain protected regardless of the leaf name,
+    # including names used for safe templates elsewhere.
+    if "://" not in path and ".secrets" in norm_path.lower().split("/"):
+        return True
 
     # Allowed .env templates (e.g. .env.example)
     if base_lower.startswith(".env.") and any(base_lower.endswith(sfx) for sfx in _ALLOWED_ENV_SUFFIXES):
@@ -567,22 +575,30 @@ def _env_is_effective_head(raw_tokens: list[str]) -> bool:
 
 
 def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecision | None:
+    asks = []
+    deny = _check_sensitive_operation(command, raw_tokens, asks)
+    return deny or _confirmed_asks(asks)
+
+
+def _check_sensitive_operation(command, raw_tokens, asks):
     # 0. Check subshell command substitutions & process substitutions <(...) only if triggers present
-    if "$" in command or "`" in command or "<(" in command or ">(" in command:
+    if "`" in command or (")" in command and ("$(" in command or "<(" in command or ">(" in command)):
         subshell_matches = _RE_SUBSHELL_EXTRACT.findall(command)
-        for match_tuple in subshell_matches:
+        for index, match_tuple in enumerate(subshell_matches, 1):
             inner_cmd = (match_tuple[0] or match_tuple[1] or match_tuple[2] or match_tuple[3]).strip()
             if inner_cmd:
                 try:
-                    inner_tokens = shlex.split(inner_cmd, posix=True)
+                    inner_tokens = _split_shell_words(inner_cmd)
                     inner_dec = _check_sensitive_paths(inner_cmd, inner_tokens)
-                    if inner_dec:
+                    if inner_dec and inner_dec.decision == "deny":
                         return inner_dec
+                    if inner_dec and inner_dec.decision == "ask":
+                        _record_ask(asks, inner_dec, ("substitution", index))
                 except ValueError:
                     pass
 
     tokens = _unwrap_tokens(raw_tokens)
-    words = _drop_redirections(tokens)
+    words = _drop_redirections(tokens) if "<" in command or ">" in command else tokens
     excluded_src = None
 
     # Special case: 'env' or assignments alone without a subsequent command.
@@ -633,8 +649,10 @@ def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecis
                 # paths at module load time).
                 from .engine import evaluate_security
                 inner_dec = evaluate_security(inner_cmd, _nested=True)
-                if inner_dec.decision != "allow":
+                if inner_dec.decision == "deny":
                     return inner_dec
+                if inner_dec.decision == "ask":
+                    _record_ask(asks, inner_dec, ("shell argument", target_idx + 1))
 
     # Special case: language runtime inline evaluation (-c, -e, -r, --eval)
     if (
@@ -741,6 +759,9 @@ def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecis
             if dst_base == ".env" or dst_base.startswith(".env.") or dst_base.startswith(".envrc"):
                 return None
 
+    if not _quick_check_hit(command):
+        return None
+
     # Exclusions for safe developer tools (git commit messages, branch/tag names, grep regex patterns, pytest filter)
     excluded_tokens = set()
     # TK-60 STEP-G1 (REQ-09): grep/rg/git-grep pattern exclusion is by
@@ -816,9 +837,6 @@ def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecis
             if tok in ("-k", "-m") and idx + 1 < len(tokens):
                 excluded_tokens.add(tokens[idx + 1])
 
-    if not _quick_check_hit(command):
-        return None
-
     # TK-57 S1 (REQ-01) condition (b): non-flag operands of file-read heads
     # and git's own read verbs are in scope for the secret-keyword class
     # even when the operand itself isn't path-like (bare `cat api_key`).
@@ -833,9 +851,11 @@ def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecis
     # (test_perf.py's 150-file wide command).
     command_has_new_secret_hint = _matches_new_secret_substrings(command)
 
+    # A repeated literal has the same lexical hint within this operation.
+    no_credential_hint = set()
     # Generic file reader / flag / argument / shell redirection inspection
     for idx, tok in enumerate(tokens):
-        if idx in excluded_indices or tok in excluded_tokens or tok == excluded_src:
+        if idx in excluded_indices or tok in excluded_tokens or tok == excluded_src or tok in no_credential_hint:
             continue
         clean = _strip_redirection(tok).strip("'\"")
         if not clean:
@@ -845,6 +865,7 @@ def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecis
         if not _RE_SENSITIVE_QUICK_CHECK.search(clean) and not (
             command_has_new_secret_hint and _matches_new_secret_substrings(clean)
         ):
+            no_credential_hint.add(tok)
             continue
         # TK-57 S1 (REQ-01) condition (a): any path-like token (contains
         # '/' or '.') is in scope for the secret-keyword class regardless

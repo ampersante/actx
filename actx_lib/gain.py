@@ -69,171 +69,117 @@ def _empty_conn():
     return conn
 
 
-def _saved_expression():
-    return "MAX(0, bytes_before - bytes_after)"
-
-
-def _totals(conn):
-    row = conn.execute(
-        "SELECT COALESCE(SUM(%s), 0) AS saved, COUNT(*) AS calls, "
-        "COALESCE(SUM(bytes_before), 0) AS raw FROM calls"
-        % _saved_expression()
-    ).fetchone()
-    return int(row["saved"]), int(row["calls"]), int(row["raw"])
-
-
-def _top_saved(conn):
-    return conn.execute(
-        "SELECT category, SUM(%s) AS saved FROM calls "
-        "GROUP BY category ORDER BY saved DESC, category ASC LIMIT 5"
-        % _saved_expression()
-    ).fetchall()
-
-
-def _top_calls(conn):
-    return conn.execute(
-        "SELECT category, COUNT(*) AS calls FROM calls "
-        "GROUP BY category ORDER BY calls DESC, category ASC LIMIT 5"
-    ).fetchall()
-
-
 def _strategy_breakdown(conn):
     rows = conn.execute(
-        "SELECT strategy, SUM(%s) AS saved, COUNT(*) AS calls FROM calls "
-        "WHERE strategy != '' GROUP BY strategy ORDER BY saved DESC, strategy ASC"
-        % _saved_expression()
+        f"SELECT strategy, {tracking.SIZE_COLUMNS} FROM calls WHERE strategy != '' "
+        "GROUP BY strategy ORDER BY gross_saved_bytes DESC, strategy ASC"
     ).fetchall()
-    total = sum(int(r["saved"]) for r in rows)
+    total = sum(r["gross_saved_bytes"] for r in rows)
     return [
         {
+            **tracking.size_fields(r),
             "strategy": r["strategy"],
-            "saved_bytes": int(r["saved"]),
-            "calls": int(r["calls"]),
-            "percent": round(int(r["saved"]) / total * 100, 1) if total else 0.0,
+            "saved_bytes": r["gross_saved_bytes"],
+            "percent": round(r["gross_saved_bytes"] / total * 100, 1) if total else 0.0,
         }
         for r in rows
     ]
 
 
-def _daily(conn):
-    rows = conn.execute(
-        "SELECT date(timestamp, 'unixepoch', 'localtime') AS day, "
-        "SUM(%s) AS saved FROM calls GROUP BY day ORDER BY day"
-        % _saved_expression()
-    ).fetchall()
-    return [(row["day"], int(row["saved"])) for row in rows]
-
-
-def _history(conn):
-    rows = conn.execute(
-        "SELECT timestamp, category, bytes_before, bytes_after FROM calls "
-        "ORDER BY timestamp DESC LIMIT 10"
-    ).fetchall()
-    return [
-        (
-            datetime.fromtimestamp(int(row["timestamp"])).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            ),
-            row["category"],
-            max(0, int(row["bytes_before"]) - int(row["bytes_after"])),
-        )
-        for row in rows
-    ]
-
-
 def _fmt_total(conn):
-    saved, calls, raw = _totals(conn)
+    row = conn.execute(f"SELECT {tracking.SIZE_COLUMNS} FROM calls").fetchone()
+    saved, raw = row["gross_saved_bytes"], row["raw"]
+    categories = conn.execute(
+        f"SELECT category, {tracking.SIZE_COLUMNS} FROM calls GROUP BY category "
+        "ORDER BY gross_saved_bytes DESC, category"
+    ).fetchall()
     return {
-        "calls": calls,
+        **tracking.size_fields(row),
         "total_saved_bytes": saved,
         "estimated_tokens": saved // 4,
         "savings_percent": round(saved / raw * 100, 1) if raw else 0.0,
         "top_saved": [
-            {"category": r["category"], "saved_bytes": int(r["saved"])}
-            for r in _top_saved(conn)
+            {"category": r["category"], "saved_bytes": r["gross_saved_bytes"]}
+            for r in categories[:5]
         ],
         "top_calls": [
-            {"category": r["category"], "calls": int(r["calls"])}
-            for r in _top_calls(conn)
+            {"category": r["category"], "calls": r["calls"]}
+            for r in sorted(categories, key=lambda r: (-r["calls"], r["category"]))[:5]
         ],
         "top_strategies": _strategy_breakdown(conn)[:5],
+        "top_category_changes": [
+            {"category": r["category"], **tracking.size_fields(r)} for r in categories[:5]
+        ],
     }
 
 
-def _fmt_daily(conn):
-    return {
-        "daily": [
-            {"date": day, "saved_bytes": saved} for day, saved in _daily(conn)
-        ]
-    }
-
-
-def _fmt_history(conn):
-    return {
-        "history": [
-            {"timestamp": stamp, "category": category, "saved_bytes": saved}
-            for stamp, category, saved in _history(conn)
-        ]
-    }
-
-
-def _fmt_graph(conn):
-    return {"graph": _fmt_daily(conn)["daily"]}
-
-
-def _fmt_breakdown(conn):
-    return {"breakdown": _strategy_breakdown(conn)}
-
-
-_JSON_BUILDERS = {
-    "total": _fmt_total,
-    "daily": _fmt_daily,
-    "history": _fmt_history,
-    "graph": _fmt_graph,
-    "breakdown": _fmt_breakdown,
-}
-
-
-def _print_text(view, conn):
+def _report(view, conn):
     if view == "total":
-        saved, calls, raw = _totals(conn)
-        print("calls: %d" % calls)
-        print("saved: %d bytes (~%d tokens)" % (saved, saved // 4))
-        print("savings: %.1f%% of raw bytes" % (saved / raw * 100 if raw else 0.0))
-        for r in _top_saved(conn):
-            print("top saved: %s %d bytes" % (r["category"], int(r["saved"])))
-        for r in _top_calls(conn):
-            print("top calls: %s %d" % (r["category"], int(r["calls"])))
-        for r in _strategy_breakdown(conn)[:3]:
-            print(
-                "top strategy: %s %d bytes %.1f%%"
-                % (r["strategy"], r["saved_bytes"], r["percent"])
-            )
+        data = _fmt_total(conn)
+    elif view == "breakdown":
+        data = {view: _strategy_breakdown(conn)}
+    elif view == "history":
+        rows = conn.execute(
+            "SELECT timestamp, category, bytes_before - bytes_after AS delta "
+            "FROM calls ORDER BY timestamp DESC, rowid DESC LIMIT 10"
+        )
+        data = {view: [
+            {
+                "timestamp": datetime.fromtimestamp(r["timestamp"]).strftime("%Y-%m-%d %H:%M:%S"),
+                "category": r["category"],
+                "saved_bytes": max(0, r["delta"]),
+                "net_saved_bytes": r["delta"],
+            }
+            for r in rows
+        ]}
+    else:
+        rows = conn.execute(
+            f"SELECT date(timestamp, 'unixepoch', 'localtime') AS day, {tracking.SIZE_COLUMNS} "
+            "FROM calls GROUP BY day ORDER BY day"
+        )
+        data = {view: [
+            {"date": r["day"], "saved_bytes": r["gross_saved_bytes"], **tracking.size_fields(r)}
+            for r in rows
+        ]}
+    return {"measurement": "recorded_bytes", "delivered_bytes": None, **data}
+
+
+def _change(row):
+    return ("net: %d bytes (%d smaller, %d larger, %d equal)" % (
+        row["net_saved_bytes"], row["decreased"], row["increased"], row["unchanged"]
+    ))
+
+
+def _print_text(view, data):
+    print("Basis: recorded bytes. Historical delivery unknown.")
+    if view == "total":
+        print("calls: %d" % data["calls"])
+        print(_change(data))
+        print("gross saved: %d bytes (~%d tokens)" % (data["total_saved_bytes"], data["estimated_tokens"]))
+        print("gross savings: %.1f%% of recorded input" % data["savings_percent"])
+        for row in data["top_category_changes"]:
+            print("top saved: %s %d bytes, %s" % (row["category"], row["gross_saved_bytes"], _change(row)))
+        for row in data["top_calls"]:
+            print("top calls: %s %d" % (row["category"], row["calls"]))
+        for row in data["top_strategies"][:3]:
+            print("top strategy: %s %d bytes %.1f%%, %s" % (
+                row["strategy"], row["saved_bytes"], row["percent"], _change(row)))
         return
-    if view == "breakdown":
-        for r in _strategy_breakdown(conn):
-            print(
-                "%s %d bytes %.1f%% (%d calls)"
-                % (r["strategy"], r["saved_bytes"], r["percent"], r["calls"])
-            )
-        return
-    if view == "daily":
-        for day, saved in _daily(conn):
-            print("%s: %d bytes" % (day, saved))
-        return
-    if view == "history":
-        for stamp, category, saved in _history(conn):
-            print("%s %s: %d bytes" % (stamp, category, saved))
-        return
-    rows = _daily(conn)
+    rows = data[view]
     if not rows:
         print("no data")
         return
-    max_saved = max(saved for _, saved in rows)
-    scale = max(1, max_saved // 10)
-    for day, saved in rows:
-        bar = "#" * max(0, saved // scale)
-        print("%s %d %s" % (day, saved, bar))
+    scale = max(1, max(row["saved_bytes"] for row in rows) // 10)
+    for row in rows:
+        if view == "history":
+            print("%s %s: gross %d, net: %d bytes" % (
+                row["timestamp"], row["category"], row["saved_bytes"], row["net_saved_bytes"]))
+        elif view == "breakdown":
+            print("%s gross %d bytes %.1f%% (%d calls), %s" % (
+                row["strategy"], row["saved_bytes"], row["percent"], row["calls"], _change(row)))
+        else:
+            bar = " " + "#" * (row["saved_bytes"] // scale) if view == "graph" else ""
+            print("%s: gross %d bytes%s, %s" % (row["date"], row["saved_bytes"], bar, _change(row)))
 
 
 def main(args):
@@ -246,10 +192,11 @@ def main(args):
     if conn is None:
         conn = _empty_conn()
     try:
+        data = _report(view, conn)
         if fmt == "json":
-            print(json.dumps(_JSON_BUILDERS[view](conn)))
+            print(json.dumps(data))
         else:
-            _print_text(view, conn)
+            _print_text(view, data)
         return 0
     finally:
         conn.close()

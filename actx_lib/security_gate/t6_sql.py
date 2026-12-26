@@ -16,7 +16,7 @@ import os
 
 from actx_lib import sql_verbs
 
-from .common import SecurityDecision, _unwrap_tokens
+from .common import SecurityDecision, _confirmed_asks, _operation_tokens, _record_ask, _unwrap_tokens
 
 
 
@@ -68,6 +68,36 @@ def _pg_restore_list_only(args: list[str]) -> bool:
     return listed and operands == 1
 
 
+_SQL_FILE_REASON = "SQL from a file (-f/--file/-init) cannot be scanned, requiring human confirmation"
+
+
+def _sql_file_arguments(head, args):
+    """Separate file input options before classifying inline SQL arguments."""
+    files = []
+    inline = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in sql_verbs.SQL_FILE_FLAGS:
+            files.append(index + 2)
+            index += 2
+        elif arg.startswith("--file="):
+            files.append(index + 2)
+            index += 1
+        else:
+            count = 2 if arg in ("-c", "--command", "-cmd", "--cmd") else sql_verbs._value_flag_skip(head, arg) or 1
+            inline.extend(args[index:index + count])
+            index += count
+    return files, inline
+
+
+def _unclassified_sql(payload):
+    return _sql_ask(
+        "SQL payload without an explicit read-only class (%r) requires human confirmation (default-deny)"
+        % payload.strip()[:40]
+    )
+
+
 def _check_sql(command: str, raw_tokens: list[str], words: list[str] | None = None) -> SecurityDecision | None:
     """T6_HIGH_RISK_SQL (TK-43, REQ-03): full SQL payload gating for
     psql/sqlite3/duckdb plus pg_restore.
@@ -91,6 +121,7 @@ def _check_sql(command: str, raw_tokens: list[str], words: list[str] | None = No
       containing a bare dangerous word as its own token (`psql -d drop`)
       asks, same class as the T6 flag-value FP; a `;` or dangerous word
       inside a SQL string literal asks (worst-statement classification)."""
+    asks = []
     try:
         # Substring pre-filter (T5 precedent): non-SQL commands stop at one
         # cheap scan; the gate budget is <1ms (PRD 12).
@@ -112,30 +143,41 @@ def _check_sql(command: str, raw_tokens: list[str], words: list[str] | None = No
             )
         if head not in _SQL_GATE_HEADS:
             return None
-        rest = tokens[1:]
-        if any(
-            tok in sql_verbs.SQL_FILE_FLAGS or tok.startswith("--file=")
-            for tok in rest
-        ):
-            return _sql_ask(
-                "SQL from a file (-f/--file/-init) cannot be scanned, requiring human confirmation"
-            )
+        rest = _operation_tokens(raw_tokens)[1:]
+        files, sql_args = _sql_file_arguments(head, rest)
+        for index in files:
+            _record_ask(asks, _sql_ask(_SQL_FILE_REASON), ("argument", index), rule="SQL input file")
         dangerous = sql_verbs.danger_reason(command)
-        if dangerous:
-            return _sql_ask(dangerous)
-        payloads = sql_verbs.sql_payloads(head, rest)
-        if not payloads:
-            # Bare REPL / flags-only listing form: nothing to classify (the
-            # hang policy owns the interactive case, exit 125).
-            return None
-        for payload in payloads:
-            if sql_verbs.classify_payload(payload) != "ro":
-                return _sql_ask(
-                    "SQL payload without an explicit read-only class (%r) requires human confirmation (default-deny)"
-                    % payload.strip()[:40]
-                )
-        return None
+        payloads = sql_verbs.sql_payloads(head, sql_args)
+        inline = []
+        first = None
+        for index, payload in enumerate(payloads, 1):
+            reason = sql_verbs.danger_reason(payload)
+            if reason and dangerous:
+                _record_ask(inline, _sql_ask(reason), ("SQL payload", index), rule="SQL mutation")
+                if reason == dangerous and first is None:
+                    first = len(inline) - 1
+            elif sql_verbs.classify_payload(payload) != "ro":
+                _record_ask(inline, _unclassified_sql(payload), ("SQL payload", index), rule="unclassified SQL",
+                    public_reason=reason or "The SQL payload has no explicit read-only class")
+        # Keep the broad safeguard and its original precedence. Attribute
+        # it to the actual payload when the payload explains it.
+        if first is not None:
+            asks.append(inline.pop(first))
+        elif dangerous:
+            _record_ask(asks, _sql_ask(dangerous), rule="SQL text")
+        asks.extend(inline)
+        if not asks and rest != tokens[1:]:
+            # Preserve a legacy confirmation on ambiguous wrapper material
+            # without calling those arguments separate SQL operations.
+            if any(tok in sql_verbs.SQL_FILE_FLAGS or tok.startswith("--file=") for tok in tokens[1:]):
+                return _sql_ask(_SQL_FILE_REASON)
+            for payload in sql_verbs.sql_payloads(head, tokens[1:]):
+                if sql_verbs.classify_payload(payload) != "ro":
+                    return _unclassified_sql(payload)
+        return _confirmed_asks(asks)
     except Exception:
-        return _sql_ask(
+        _record_ask(asks, _sql_ask(
             "SQL gate internal error - requiring human confirmation"
-        )
+        ), rule="SQL gate error")
+        return _confirmed_asks(asks)

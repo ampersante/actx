@@ -10,10 +10,12 @@ never-empty guard (with the --failures exception) and the tree split.
 import io
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from actx_lib import redaction, runner
@@ -199,15 +201,15 @@ class RunLosslessTests(_Base):
         self.assertEqual(err, "e  [×2]\nbold\n")
         self.assertEqual(self.tee_files(), [])
 
-    def test_line_cap_cut_forces_tee_named_in_marker(self):
+    def test_line_cap_keeps_unique_data_inline_and_in_complete_tee(self):
         raw = synthetic_text() + "password=hunter2\n"
         rc, out, err = self.run_mocked(
             subprocess.CompletedProcess(["cat", "f"], 0, raw, ""),
             runner.run_lossless, ["cat", "f"], self.config,
         )
         self.assertEqual(rc, 0)
-        path, record = self.only_tee(err)
-        self.assertIn("lines omitted — full output: %s]" % path, out)
+        _, record = self.only_tee(err)
+        self.assertEqual(out, redaction.redact_text(runner._lossless_transform(raw)))
         self.assertEqual(record["stdout"], redaction.redact_text(raw))
         self.assertEqual(record["exit_code"], 0)
 
@@ -217,8 +219,8 @@ class RunLosslessTests(_Base):
             subprocess.CompletedProcess(["cat", "f"], 0, raw, ""),
             runner.run_lossless, ["cat", "f"], self.config,
         )
-        self.assertEqual(out, "short\n" + "y" * 300 + "...(truncated)\n")
-        path, record = self.only_tee(err)
+        self.assertEqual(out, raw)
+        _, record = self.only_tee(err)
         self.assertEqual(record["stdout"], raw)
 
     def test_uncut_output_not_teed(self):
@@ -237,7 +239,7 @@ class RunLosslessTests(_Base):
             subprocess.CompletedProcess(["bq", "show"], 0, raw, ""),
             runner.run_lossless, ["bq", "show"], self.config,
         )
-        self.assertEqual(out, redaction.redact_text(raw) + "\n")
+        self.assertEqual(out, redaction.redact_text(raw))
         self.assertNotIn("hunter2", out)
         json.loads(out)
         self.assertEqual(self.tee_files(), [])
@@ -260,10 +262,9 @@ class RunLosslessTests(_Base):
             runner.run_lossless, ["cat", "f"], self.config,
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(out.count("line 0000\t"), 1)
+        self.assertEqual(out, runner._lossless_transform(raw))
         self.assertEqual(err.count("[actx] tee write failed"), 1)
         self.assertNotIn("[full output", err)
-        self.assertIn("lines omitted — сузьте команду]", out)
 
     def test_policy_tee_oserror_does_not_duplicate_output(self):
         # tee.mode=always on an uncut output: a failing write used to fall
@@ -310,8 +311,8 @@ class RunGenericTests(_Base):
             runner.run, ["tool", "get"], self.config,
         )
         self.assertEqual(rc, 1)
-        path, record = self.only_tee(err)
-        self.assertIn("full output: %s]" % path, out)
+        _, record = self.only_tee(err)
+        self.assertEqual(out, runner._lossless_transform(raw))
         self.assertEqual(record["stdout"], raw)
         self.assertEqual(record["exit_code"], 1)
 
@@ -321,7 +322,7 @@ class RunGenericTests(_Base):
             subprocess.CompletedProcess(["tool", "get"], 0, raw, ""),
             runner.run, ["tool", "get"], self.config,
         )
-        self.assertEqual(out, redaction.redact_text(raw) + "\n")
+        self.assertEqual(out, redaction.redact_text(raw))
         self.assertEqual(json.loads(out)["items"], list(range(1000)))
 
 
@@ -332,20 +333,20 @@ class CompactedResultTests(_Base):
             runner.compacted_result, ["tool"], result, self.config, compact_fn
         )
 
-    def test_empty_compactor_prints_lossless_form(self):
+    def test_empty_compactor_prints_safe_exact_output(self):
         for empty in ("", "  \n"):
             rc, out, err = self.compact(
                 "a\na\n\x1b[1mb\x1b[0m\npassword=hunter2\n", lambda r: empty
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(out, "a  [×2]\nb\npassword=%s\n" % MASK)
+            self.assertEqual(out, "a\na\n\x1b[1mb\x1b[0m\npassword=%s\n" % MASK)
 
     def test_empty_compactor_cut_forces_tee(self):
         raw = synthetic_text()
         rc, out, err = self.compact(raw, lambda r: "", rc=1)
         self.assertEqual(rc, 1)
-        path, record = self.only_tee(err)
-        self.assertIn("full output: %s]" % path, out)
+        _, record = self.only_tee(err)
+        self.assertEqual(out, raw)
         self.assertEqual(record["stdout"], raw)
 
     def test_failures_mode_green_run_stays_silent(self):
@@ -359,6 +360,17 @@ class CompactedResultTests(_Base):
 
 
 class StdoutSurvivesNonZeroExitTests(_Base):
+    def test_binary_reads_preserve_the_first_capture_without_running_cat_twice(self):
+        for run, args in ((read_filter.run, ["f.py", "--level", "aggressive"]),
+                          (smart_filter.run, ["f.py"])):
+            for raw in (b"def f():\n    pass\n\xff\xfe\n", b"a\x00b\n"):
+                with self.subTest(run=run, raw=raw):
+                    result = subprocess.CompletedProcess(["cat", "f.py"], 0, raw, b"warning\n")
+                    rc, out, err = self.run_mocked(result, run, args, self.config)
+                    self.spawn.assert_called_once()
+                    self.assertEqual((rc, out.encode("utf-8", "surrogateescape"), err),
+                                     (0, raw, "warning\n"))
+
     def test_find_partial_results_shown(self):
         rc, out, err = self.execute_mocked(
             subprocess.CompletedProcess(
@@ -414,11 +426,11 @@ class ListingTeeTests(_Base):
         work = self.make_dir(40)
         rc, out, err = self.capture(system_filter.run_ls, [work], self.config)
         self.assertEqual(rc, 0)
-        self.assertIn("  ... (30 more)", out)
         raw = subprocess.run(
             ["ls", "-1", work], capture_output=True, text=True
         ).stdout
-        path, record = self.only_tee(err)
+        self.assertEqual(out, raw)
+        _, record = self.only_tee(err)
         self.assertEqual(record["stdout"], redaction.redact_text(raw))
 
     def test_short_ls_not_teed(self):
@@ -433,8 +445,8 @@ class ListingTeeTests(_Base):
             subprocess.CompletedProcess(["find", "."], 0, raw, ""),
             system_filter.run_find, ["."], self.config,
         )
-        self.assertIn("  ... (5 more)", out)
-        path, record = self.only_tee(err)
+        self.assertEqual((rc, out), (0, raw))
+        _, record = self.only_tee(err)
         self.assertEqual(record["stdout"], raw)
 
     def test_find_pure_reformat_not_teed(self):
@@ -451,27 +463,23 @@ class ListingTeeTests(_Base):
         self.assertEqual(self.tee_files(), [])
 
     def test_git_status_group_cut_tees_porcelain(self):
-        porcelain = "".join(" M f%03d.py\n" % i for i in range(205))
+        porcelain = "## main\n" + "".join(" M f%03d.py\n" % i for i in range(205))
         rc, out, err = self.execute_mocked(
-            [
-                subprocess.CompletedProcess(["git"], 0, porcelain, ""),
-                subprocess.CompletedProcess(["git"], 0, "main\n", ""),
-            ],
+            subprocess.CompletedProcess(["git"], 0, porcelain, ""),
             git_filter.run, ["status"], self.config,
         )
         self.assertEqual(rc, 0)
-        self.assertIn("  ... (5 more)", out)
-        path, record = self.only_tee(err)
+        self.assertEqual(out, porcelain)
+        _, record = self.only_tee(err)
         self.assertEqual(record["stdout"], porcelain)
 
     def test_tree_walk_cap_tees_full_walk(self):
         work = self.make_dir(205)
         rc, out, err = self.capture(tree_filter.run, [work], self.config)
         self.assertEqual(rc, 0)
-        self.assertEqual(len(out.strip().split("\n")), 200)
-        self.assertTrue(out.rstrip().endswith("... (7 more)"))
         full = [work + " (205)"] + ["  file_%03d.txt" % i for i in range(205)]
-        path, record = self.only_tee(err)
+        self.assertEqual(out, "\n".join(full) + "\n")
+        _, record = self.only_tee(err)
         self.assertEqual(record["stdout"], "\n".join(full) + "\n")
 
     def test_short_tree_not_teed(self):
@@ -500,6 +508,151 @@ class TreeBinaryTests(_Base):
         ):
             rc, out, err = self.capture(tree_filter.run, ["-L", "2"], self.config)
         self.assertEqual((rc, out, err), (127, "", "tree: command not found\n"))
+
+
+class CompleteTeeTests(_Base):
+    def test_ten_mib_exact_per_stream_and_over_limit_keeps_bytes_inline(self):
+        cmd = ["test-output"]
+        payload = "x" * (10 * 1024 * 1024)
+        for index in (0, 1):
+            for length in (len(payload), len(payload) + 1):
+                with self.subTest(stream=index, length=length):
+                    streams = ["small stream\n", "small stream\n"]
+                    streams[index] = payload if length == len(payload) else payload + "y"
+                    self.config["tee"].update(enabled=True, mode="always")
+                    captured = subprocess.CompletedProcess(cmd, 0, *streams)
+                    code, out, err = self.run_mocked(
+                        captured, runner.run_machine, cmd, self.config,
+                    )
+                    self.assertEqual(code, 0)
+                    self.assertEqual(out, streams[0])
+                    if length == len(payload):
+                        path, record = self.only_tee(err)
+                        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+                        self.assertEqual(stat.S_IMODE(os.stat(self.tee_dir).st_mode), 0o700)
+                        self.assertEqual((record["stdout"], record["stderr"]), tuple(streams))
+                        os.unlink(path)
+                    else:
+                        self.assertEqual(err, streams[1])
+                        self.assertEqual(self.tee_files(), [])
+
+    def test_concurrent_identical_argv_at_identical_time_has_two_complete_copies(self):
+        cmd = ["test-output"]
+        with mock.patch.object(runner.time, "time_ns", return_value=1_000_000_000), \
+             ThreadPoolExecutor(max_workers=2) as workers:
+            paths = list(workers.map(
+                lambda value: runner._write_tee(cmd, value, "", 0, self.tee_dir),
+                ("first value", "second value"),
+            ))
+        self.assertNotEqual(*paths)
+        self.assertEqual(sorted(paths), self.tee_files())
+        for path, expected in zip(paths, ("first value", "second value")):
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["stdout"], expected)
+
+    def test_short_write_never_publishes_and_keeps_exact_output(self):
+        cmd = ["test-output"]
+        raw = "unique line\n" * 3 + "unique tail"
+        self.config["tee"].update(enabled=True, mode="always")
+        open_fd = os.fdopen
+
+        def short_fd(fd, mode):
+            handle = open_fd(fd, mode)
+            write = handle.write
+            handle.write = lambda data: write(data[:-1])
+            return handle
+
+        result = subprocess.CompletedProcess(cmd, 0, raw, "")
+        with mock.patch.object(runner.os, "fdopen", side_effect=short_fd):
+            rc, out, err = self.run_mocked(result, runner.run_machine, cmd, self.config)
+        self.assertEqual((rc, out), (0, raw))
+        self.assertEqual(err, "[actx] tee write failed: incomplete tee write\n")
+        self.assertEqual(self.tee_files(), [])
+
+    def test_publication_collision_preserves_existing_copy_and_inline_output(self):
+        cmd = ["test-output"]
+        self.config["tee"].update(enabled=True, mode="always")
+        link = os.link
+        collision = b'{"stdout": "other invocation"}'
+
+        def competing_link(source, destination, **kwargs):
+            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600, dir_fd=kwargs["dst_dir_fd"])
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(collision)
+            return link(source, destination, **kwargs)
+
+        raw = "unique output\n"
+        result = subprocess.CompletedProcess(cmd, 0, raw, "")
+        with mock.patch.object(runner.os, "link", side_effect=competing_link) as publish:
+            rc, out, err = self.run_mocked(result, runner.run_machine, cmd, self.config)
+        publish.assert_called_once()
+        self.assertEqual((rc, out), (0, raw))
+        self.assertIn("[actx] tee write failed:", err)
+        self.assertNotIn("[full output:", err)
+        self.assertEqual(len(self.tee_files()), 1)
+        with open(self.tee_files()[0], "rb") as handle:
+            self.assertEqual(handle.read(), collision)
+
+    def test_file_substitution_omits_link_and_preserves_substituted_file(self):
+        cmd = ["test-output"]
+        self.config["tee"].update(enabled=True, mode="always")
+        link = os.link
+        replacement = b"unrelated file"
+
+        def substitute(source, destination, **kwargs):
+            link(source, destination, **kwargs)
+            dir_fd = kwargs["dst_dir_fd"]
+            os.unlink(destination, dir_fd=dir_fd)
+            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600, dir_fd=dir_fd)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(replacement)
+
+        raw = "safe inline value"
+        result = subprocess.CompletedProcess(cmd, 0, raw, "")
+        with mock.patch.object(runner.os, "link", side_effect=substitute):
+            rc, out, err = self.run_mocked(result, runner.run_machine, cmd, self.config)
+        self.assertEqual((rc, out), (0, raw))
+        self.assertEqual(err, "[actx] tee write failed: published tee does not match its completed copy\n")
+        paths = self.tee_files()
+        self.assertEqual(len(paths), 1)
+        with open(paths[0], "rb") as handle:
+            self.assertEqual(handle.read(), replacement)
+
+    def test_rotation_at_equal_times_leaves_earliest_fact_inline(self):
+        cmd = ["test-output"]
+        self.config["tee"].update(enabled=True, mode="always")
+        result = subprocess.CompletedProcess(cmd, 0, "earliest unique fact", "")
+        with mock.patch.object(runner.time, "time_ns", return_value=1_000_000_000):
+            rc, out, err = self.run_mocked(result, runner.run_machine, cmd, self.config)
+            self.assertEqual(rc, 0)
+            first, record = self.only_tee(err)
+            self.assertEqual(record["stdout"], out)
+            os.utime(first, ns=(1_000_000_000, 1_000_000_000))
+            note = os.path.join(self.tee_dir, "notes.log")
+            with open(note, "w", encoding="utf-8") as handle:
+                handle.write("unrelated")
+            os.utime(note, ns=(0, 0))
+            for index in range(99):
+                copy = runner._write_tee(cmd, "value %d" % index, "", 0, self.tee_dir)
+                os.utime(copy, ns=(1_000_000_000, 1_000_000_000))
+            self.assertEqual(len(self.tee_files()), 101)
+            self.assertIn(first, self.tee_files())
+            last = runner._write_tee(cmd, "latest value", "", 0, self.tee_dir)
+        self.assertEqual(len(self.tee_files()), 101)
+        self.assertIn(last, self.tee_files())
+        self.assertFalse(os.path.exists(first))
+        with open(note, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "unrelated")
+        self.assertEqual(out, "earliest unique fact")
+
+    def test_existing_custom_dir_keeps_mode_and_tee_file_is_private(self):
+        os.mkdir(self.tee_dir, 0o755)
+        original = stat.S_IMODE(os.stat(self.tee_dir).st_mode)
+        path = runner._write_tee(["test-output"], "payload", "", 0, self.tee_dir)
+        self.assertEqual(stat.S_IMODE(os.stat(self.tee_dir).st_mode), original)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
 
 if __name__ == "__main__":

@@ -925,7 +925,8 @@ class InterfaceTest(unittest.TestCase):
         # namedtuples: immutable records (assignment raises AttributeError).
         self.assertEqual(
             list(Unit._fields),
-            ["text", "pos", "sep_before", "variant_of", "dyn_head", "multiline"],
+            ["text", "pos", "sep_before", "variant_of", "dyn_head", "multiline",
+             "end", "words", "redirections"],
         )
         self.assertEqual(list(Nested._fields), ["text", "kind", "pos"])
         self.assertEqual(
@@ -933,11 +934,44 @@ class InterfaceTest(unittest.TestCase):
             [
                 "units", "nested", "heredoc_body_lines", "canonical",
                 "heredoc_quoted_lines", "heredoc_unquoted_lines", "function_names",
+                "heredocs", "heredoc_offsets_complete",
             ],
         )
         u = parse_command("echo a").units[0]
         with self.assertRaises(AttributeError):
             u.text = "x"
+
+    def test_two_pipeline_heredocs_keep_exact_receivers_and_expansion_modes(self):
+        prefix = "cat 3<<'A' | curl --config - <<-B\n"
+        quoted_body = "data = @.env\n"
+        expandable_body = "data = @demo\n"
+        self.assertEqual(len(quoted_body), len(expandable_body))
+        for first, second in ((quoted_body, expandable_body), (expandable_body, quoted_body)):
+            text = f"{prefix}{first}A\n{second}B"
+            parsed = parse_command(text)
+            source, receiver = parsed.units
+            self.assertEqual(text[source.pos:source.end], "cat 3<<'A'")
+            self.assertEqual(text[receiver.pos:receiver.end], "curl --config - <<-B")
+            self.assertEqual(receiver.sep_before, "|")
+            self.assertEqual([word.value for word in receiver.words], ["curl", "--config", "-"])
+            left, right = parsed.heredocs
+            self.assertEqual(source.redirections[0].pos, left.redirect_pos)
+            self.assertEqual(receiver.redirections[0].pos, right.redirect_pos)
+            self.assertEqual((left.quoted, right.quoted, right.strip_tabs), (True, False, True))
+            self.assertEqual(text[left.body_start:left.body_end], first)
+            self.assertEqual(text[right.body_start:right.body_end], second)
+
+    def test_literal_and_glob_words_keep_source_provenance(self):
+        text = """echo '/tmp/test/*' /tmp/test/* "$DEMO_VALUE" """
+        unit = parse_command(text).units[0]
+        self.assertEqual([word.raw for word in unit.words], [
+            "echo", "'/tmp/test/*'", "/tmp/test/*", '"$DEMO_VALUE"',
+        ])
+        self.assertEqual([(word.quoted, word.expands, word.glob) for word in unit.words[1:]], [
+            (True, False, False), (False, False, True), (True, True, False),
+        ])
+        for word in unit.words:
+            self.assertEqual(text[word.pos:word.end], word.raw)
 
     def test_sep_values(self):
         allowed = {None, ";", "&", "&&", "||", "|", "|&", "\n"}
@@ -1006,6 +1040,25 @@ def _fuzz_inputs(seed=1234, count=6000):
 
 
 class FuzzTest(unittest.TestCase):
+    def test_plain_substitution_arguments_keep_source_and_budget(self):
+        from unittest import mock
+
+        def parse(text):
+            ctx = sp._Ctx()
+            try:
+                units = sp._Parser(text, ctx).parse_list(None)
+            except sp._Unsupported:
+                units = None
+            return units, ctx.nested, ctx.function_names, ctx.steps
+
+        for tail in ("", "foo()", "2>out", "case x", "# rest\ntrue", "x$(echo b)",
+                     "a\\ b", "time -p true", "echo 'x y'", "; f() { true; }", "&& echo ok"):
+            text = "echo $(cmd first " + "abc /path -f\t" * 10 + tail + ")"
+            with self.subTest(tail=tail):
+                actual = parse(text)
+                with mock.patch.object(sp, "_SUB_ARGUMENTS", re.compile(r"(?!)")):
+                    self.assertEqual(parse(text), actual)
+
     def test_fuzz(self):
         parsed = 0
         for text in _fuzz_inputs():

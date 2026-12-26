@@ -10,6 +10,9 @@ suite; this file holds a fixed sample of each.
 
 import os
 import unittest
+from unittest import mock
+
+from tools.hook_contract_runner import fixture_profile
 
 from actx_lib import hang_policy, security_gate
 
@@ -23,14 +26,7 @@ def _verdict(command):
 
 class _FixtureHome(unittest.TestCase):
     def setUp(self):
-        self._orig_home = os.environ.get("HOME")
-        os.environ["HOME"] = FIXTURE_HOME
-
-    def tearDown(self):
-        if self._orig_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = self._orig_home
+        self.enterContext(fixture_profile(FIXTURE_HOME))
 
     def assertT4Deny(self, command):
         self.assertEqual(_verdict(command), ("deny", "T4_DESTRUCTIVE_MUTATION"), command)
@@ -48,6 +44,17 @@ class _FixtureHome(unittest.TestCase):
 
 class LiteralTargetZoneTests(_FixtureHome):
     """CHK-01 / CHK-02 sample."""
+
+    def test_fixture_home_is_logical_only(self):
+        from actx_lib import config, tracking
+        from actx_lib.security_gate import t6_git
+
+        self.assertEqual(os.path.expanduser("~"), FIXTURE_HOME)
+        for path in (config._config_path(), tracking._db_path()):
+            self.assertFalse(path.startswith(FIXTURE_HOME + os.sep))
+        self.assertIsNone(t6_git._protected_branches_cache)
+        config.save({"protected_branches": ["profile-test"]})
+        self.assertIn("profile-test", t6_git.protected_branches())
 
     def test_spelling_matrix_is_one_verdict(self):
         expected = {
@@ -330,9 +337,6 @@ class SingleCommandGrammarTests(_FixtureHome):
 
     def test_each_rule_violation_keeps_todays_t4_deny(self):
         for command in (
-            "rm -rf ~/proj/build && true",          # chain
-            "true; rm -rf ~/proj/build",            # chain
-            "rm -rf ~/proj/build\ntrue",            # newline
             "X=1 rm -rf ~/proj/build",              # assignment prefix
             "env rm -rf ~/proj/build",              # wrapper
             "rm -rf $HOME/proj/build",              # unquoted $
@@ -347,6 +351,75 @@ class SingleCommandGrammarTests(_FixtureHome):
             'find ~/proj -exec stat {} ";"',        # quoted operator character
         ):
             self.assertT4Deny(command)
+
+    def test_independent_neutral_neighbors_keep_the_same_target_zones(self):
+        targets = (
+            ("~/proj/build", ("allow", None)),
+            ("/private/tmp/actx-demo-state/apricot", ("allow", None)),
+            ("/var/tmp/actx-demo-state/apricot", ("allow", None)),
+            ("/tmp", ("deny", "T4_DESTRUCTIVE_MUTATION")),
+            ("/private/tmp", ("deny", "T4_DESTRUCTIVE_MUTATION")),
+            ("/tmp/*", ("deny", "T4_DESTRUCTIVE_MUTATION")),
+            ("/tmp/demo/../other", ("deny", "T4_DESTRUCTIVE_MUTATION")),
+            ("/private/tmp/demo /tmp", ("deny", "T4_DESTRUCTIVE_MUTATION")),
+        )
+        for target, outcome in targets:
+            operation = "rm -rf " + target
+            self.assertEqual(_verdict(operation), outcome, operation)
+            for separator in ("&&", "||", ";", "\n", "|"):
+                for command in (
+                    f"{operation}{separator}printf '%s' 'literal input'",
+                    f"printf '%s' 'literal input'{separator}{operation}",
+                    f"pwd -P{separator}{operation}{separator}false",
+                    f"true{separator}{operation};\n",
+                    f"{operation}{separator}true ; ",
+                ):
+                    with self.subTest(command=command):
+                        self.assertEqual(_verdict(command), outcome)
+
+    def test_context_proofs_are_separate_for_each_occurrence(self):
+        operation = "rm -rf /private/tmp/actx-demo-state/apricot"
+        self.assertEqual(_verdict("printf '%s' marker; " + operation), ("allow", None))
+        for command in (
+            f"{operation}; source ./context; {operation}",
+            f"cd /tmp; {operation}",
+            f"printf -v X literal; {operation}",
+            f"printf '%n' X; {operation}",
+            f"unknown_reader | {operation}",
+            f"echo literal | {operation} -i",
+            f"echo literal > /tmp/marker; {operation}",
+        ):
+            with self.subTest(command=command):
+                self.assertT4Deny(command)
+        self.assertEqual(
+            _verdict(operation + "; cargo clean"), ("ask", "T6_HIGH_RISK_CARGO"),
+        )
+
+    def test_same_temp_child_on_literal_and_structural_paths_with_fallback(self):
+        from actx_lib.security_gate import engine, t4_destructive
+
+        target = "/private/tmp/actx-demo-state/apricot"
+        for spelling, count in ((target, 0), (f'"{target}"', 1)):
+            child = f"echo fixture && rm -rf {spelling}"
+            root = child.replace(target, "/private/tmp")
+            with mock.patch.object(engine, "parse_command", wraps=engine.parse_command) as parser:
+                with mock.patch.object(t4_destructive, "classify_target", wraps=t4_destructive.classify_target) as classify:
+                    self.assertEqual(_verdict(child), ("allow", None))
+                    self.assertEqual(parser.call_count, count)
+                    classify.assert_called_once_with(target, False)
+                self.assertT4Deny(root)
+                self.assertEqual(parser.call_count, 2 * count)
+        with mock.patch.object(engine, "_evaluate_parsed", side_effect=RuntimeError("fixture late failure")):
+            self.assertT4Deny(f'echo fixture && rm -rf "{target}"')
+
+    def test_exact_operation_and_command_length_limits(self):
+        operation = "rm -rf /private/tmp/actx-demo-state/apricot"
+        chain = ";".join(["true"] * 99 + [operation])
+        self.assertEqual(_verdict(chain), ("allow", None))
+        self.assertT4Deny("true;" + chain)
+        text = "echo " + "x" * (4096 - len("echo "))
+        self.assertEqual(_verdict(text), ("allow", None))
+        self.assertT4Deny(text + "x")
 
     def test_each_rule_violation_keeps_todays_ask(self):
         for command in (

@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from actx_lib import conventions, tracking
 
@@ -36,8 +37,7 @@ class InsightsTests(unittest.TestCase):
         )
 
     def seed(self, rows):
-        os.environ["HOME"] = self.home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=self.home.name):
             conn = tracking.connect()
             for category, before, after, code, timestamp, passthrough in rows:
                 command_hash = hashlib.sha1(
@@ -59,12 +59,9 @@ class InsightsTests(unittest.TestCase):
                 )
             conn.commit()
             conn.close()
-        finally:
-            del os.environ["HOME"]
 
     def seed_with_text(self, rows):
-        os.environ["HOME"] = self.home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=self.home.name):
             conn = tracking.connect()
             for text, category, before, after, code, timestamp, passthrough in rows:
                 command_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()
@@ -85,8 +82,6 @@ class InsightsTests(unittest.TestCase):
                 )
             conn.commit()
             conn.close()
-        finally:
-            del os.environ["HOME"]
 
     def test_discover_sorted_by_passthrough_frequency(self):
         self.seed(
@@ -118,17 +113,26 @@ class InsightsTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertIn("adoption: 50.0%", p.stdout)
         self.assertIn("adoption: 100.0%", p.stdout)
+        self.assertIn("1/2 smaller, gross 10, net 10 recorded bytes", p.stdout)
+
+    def test_adoption_preserves_route_count_and_reports_growth(self):
+        self.seed_with_text([("kubectl get pods", "kubectl", 100, size, 0, NOW, 0)
+                             for size in (40, 120, 100)])
+        report = json.loads(self.run_actx("insights", "--json").stdout)
+        self.assertIsNone(report["delivered_bytes"])
+        row = report["adoption"][0]
+        self.assertEqual((row["compressed"], row["adoption_pct"]), (3, 100.0))
+        for item in (row, report["repeated"][0]):
+            self.assertEqual((item["decreased"], item["increased"], item["unchanged"]), (1, 1, 1))
+            self.assertEqual((item["gross_saved_bytes"], item["net_saved_bytes"]), (60, 40))
 
     def test_mismatched_schema_exit_zero(self):
-        os.environ["HOME"] = self.home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=self.home.name):
             conn = tracking.connect()
             conn.execute("DROP TABLE IF EXISTS calls")
             conn.execute("CREATE TABLE calls (id INTEGER)")
             conn.commit()
             conn.close()
-        finally:
-            del os.environ["HOME"]
         for command in ("discover", "session"):
             p = self.run_actx(command)
             self.assertEqual(p.returncode, 0)
@@ -176,8 +180,7 @@ class InsightsTests(unittest.TestCase):
         self.assertEqual(data["repeated"][0]["calls"], 1)
 
     def test_insights_old_db_migrates(self):
-        os.environ["HOME"] = self.home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=self.home.name):
             conn = tracking.connect()
             conn.execute("DROP TABLE IF EXISTS calls")
             conn.execute(
@@ -194,8 +197,6 @@ class InsightsTests(unittest.TestCase):
             )
             conn.commit()
             conn.close()
-        finally:
-            del os.environ["HOME"]
         p = self.run_actx("insights")
         self.assertEqual(p.returncode, 0)
 
@@ -228,13 +229,13 @@ class InsightsTests(unittest.TestCase):
         p = self.run_actx("insights")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("adoption:", p.stdout)
-        self.assertIn("kubectl: 2 calls, 1 compressed, 50%", p.stdout)
-        self.assertIn("flutter: 1 calls, 1 compressed, 100%", p.stdout)
-        self.assertIn("dbt: 1 calls, 1 compressed, 100%", p.stdout)
-        self.assertIn("psql: 1 calls, 0 compressed, 0%", p.stdout)
+        self.assertIn("kubectl: 2 calls, 1 filtered, 50%", p.stdout)
+        self.assertIn("flutter: 1 calls, 1 filtered, 100%", p.stdout)
+        self.assertIn("dbt: 1 calls, 1 filtered, 100%", p.stdout)
+        self.assertIn("psql: 1 calls, 0 filtered, 0%", p.stdout)
         self.assertIn("exits 124/125 excluded", p.stdout)
         self.assertNotIn("dbt: 4 calls", p.stdout)  # 124/125 not counted
-        self.assertNotIn("dbt: 1 calls, 1 compressed, 25%", p.stdout)
+        self.assertNotIn("dbt: 1 calls, 1 filtered, 25%", p.stdout)
         self.assertNotIn("git: ", p.stdout)  # wave-0 head, not in WAVE_HEADS
         self.assertNotIn("helm: ", p.stdout)  # zero observed calls -> omitted
         # sort: calls DESC (kubectl 2 first, then the four 1-call heads)

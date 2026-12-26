@@ -89,7 +89,10 @@ def run_session(args):
                 1 for row in session_rows if row["passthrough"] == 0
             )
             adoption = filtered / total * 100 if total else 0.0
-            print("%s adoption: %.1f%%" % (start, adoption))
+            deltas = [r["bytes_before"] - r["bytes_after"] for r in session_rows]
+            print("%s filtered route adoption: %.1f%%, %d/%d smaller, gross %d, net %d recorded bytes"
+                  % (start, adoption, sum(d > 0 for d in deltas), total,
+                     sum(max(d, 0) for d in deltas), sum(deltas)))
         return 0
     finally:
         conn.close()
@@ -142,10 +145,9 @@ def _parse_insights_args(args):
 
 def _repeated(conn, cutoff, top):
     return conn.execute(
-        "SELECT command_text, COUNT(*) AS n, "
-        "COALESCE(SUM(MAX(0, bytes_before - bytes_after)), 0) AS saved "
+        f"SELECT command_text, {tracking.SIZE_COLUMNS} "
         "FROM calls WHERE timestamp >= ? AND command_text != '' "
-        "GROUP BY command_text ORDER BY n DESC, saved DESC LIMIT ?",
+        "GROUP BY command_text ORDER BY calls DESC, gross_saved_bytes DESC LIMIT ?",
         (cutoff, top),
     ).fetchall()
 
@@ -175,7 +177,7 @@ def _suggestions(repeated):
     cat_counts = {}
     for row in repeated:
         text = row["command_text"]
-        n = int(row["n"])
+        n = int(row["calls"])
         if text.startswith("git log"):
             tokens = text.split()
             if not any(
@@ -225,39 +227,39 @@ def _verbose(conn, cutoff, top):
 
 
 def _adoption(conn):
-    """Per wave-1-2 head: share of actx-mediated calls that were compressed.
+    """Legacy 'compressed' counts filtered routes, even when output grew.
     Exit 124/125 rows are excluded from BOTH terms - actx-internal
     refusals/timeouts are not an agent's choice to skip compression
     (H-F5/N-F6). Heads with zero observable calls are omitted (W-F10)."""
     from actx_lib import conventions
 
     rows = conn.execute(
-        "SELECT category, COUNT(*) AS calls, "
+        f"SELECT category, {tracking.SIZE_COLUMNS}, "
         "SUM(CASE WHEN passthrough = 0 THEN 1 ELSE 0 END) AS compressed "
         "FROM calls WHERE exit_code NOT IN (124, 125) GROUP BY category"
     ).fetchall()
-    by_head = {
-        row["category"]: (int(row["calls"]), int(row["compressed"]))
-        for row in rows
-        if row["category"] in conventions.WAVE_HEADS
-    }
-    report = [
-        (head, calls, compressed)
-        for head, (calls, compressed) in by_head.items()
-        if calls > 0
-    ]
-    report.sort(key=lambda item: (-item[1], item[0]))
+    report = []
+    for row in rows:
+        if row["category"] in conventions.WAVE_HEADS:
+            report.append({
+                "head": row["category"], **tracking.size_fields(row),
+                "compressed": row["compressed"],
+                "adoption_pct": row["compressed"] / row["calls"] * 100,
+                "decreased_pct": row["decreased"] / row["calls"] * 100,
+            })
+    report.sort(key=lambda item: (-item["calls"], item["head"]))
     return report
 
 
 def _print_insights_text(repeated, failing, passthrough, suggestions,
                           verbose, adoption):
+    print("Recorded bytes only. Historical delivery unknown.")
     print("repeated:")
     if repeated:
         for r in repeated:
             print(
-                "  %d calls  %d bytes saved  %s"
-                % (r["n"], r["saved"], r["command_text"])
+                "  %d calls  %d gross, %d net bytes saved  %s"
+                % (r["calls"], r["gross_saved_bytes"], r["net_saved_bytes"], r["command_text"])
             )
     else:
         print("  none")
@@ -286,14 +288,15 @@ def _print_insights_text(repeated, failing, passthrough, suggestions,
     else:
         print("  none")
     print(
-        "adoption: share of compressed among actx-mediated calls "
+        "adoption: filtered route share among actx-mediated calls "
         "(calls bypassing actx are not observed; exits 124/125 excluded)"
     )
     if adoption:
-        for head, calls, compressed in adoption:
+        for row in adoption:
             print(
-                "  %s: %d calls, %d compressed, %.0f%%"
-                % (head, calls, compressed, compressed / calls * 100)
+                "  %(head)s: %(calls)d calls, %(compressed)d filtered, %(adoption_pct).0f%%, "
+                "%(decreased)d smaller, %(increased)d larger, %(unchanged)d equal, "
+                "net %(net_saved_bytes)d bytes" % row
             )
     else:
         print("  none")
@@ -334,12 +337,15 @@ def run_insights(args):
                 json.dumps(
                     {
                         "days": days,
+                        "measurement": "recorded_bytes",
+                        "delivered_bytes": None,
+                        "compressed_means": "filtered_route",
                         "top": top,
                         "repeated": [
                             {
                                 "command": r["command_text"],
-                                "calls": int(r["n"]),
-                                "saved_bytes": int(r["saved"]),
+                                **tracking.size_fields(r),
+                                "saved_bytes": int(r["gross_saved_bytes"]),
                             }
                             for r in repeated
                         ],
@@ -360,15 +366,7 @@ def run_insights(args):
                             for r in passthrough
                         ],
                         "suggestions": suggestions,
-                        "adoption": [
-                            {
-                                "head": head,
-                                "calls": calls,
-                                "compressed": compressed,
-                                "adoption_pct": compressed / calls * 100,
-                            }
-                            for head, calls, compressed in adoption
-                        ],
+                        "adoption": adoption,
                         "verbose_commands": [
                             {
                                 "head": r["category"],

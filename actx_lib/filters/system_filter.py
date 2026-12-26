@@ -1,18 +1,14 @@
-"""Listing summaries: ls/gls and find. The content heads (cat head tail
-sort uniq wc rg grep) are runner.run_content paths (TK-61) and never reach
-this module."""
+"""Listing summaries for ls, gls and find."""
 
 import os
-import sys
 
 from actx_lib import runner
+
 
 _FIND_PASSTHROUGH = {
     "-print0", "-printf", "-ls", "-delete", "-exec", "-execdir",
     "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
 }
-
-
 _LS_FLAGS = {
     "-l", "-a", "-la", "-al", "-lh", "-lah", "-ahl", "-hal", "-hla", "-alh",
     "-1", "-F",
@@ -20,126 +16,78 @@ _LS_FLAGS = {
 
 
 def run_ls(args, config, head="ls"):
-    """`head` is the executed program (`gls`, Homebrew coreutils, shares
-    this summary)."""
+    """ls and gls share the listing presentation."""
+    cmd = [head] + args
     if any(arg.startswith("-") for arg in args):
-        if all(
-            (arg in _LS_FLAGS) or (not arg.startswith("-"))
-            for arg in args
-        ) and sum(1 for arg in args if not arg.startswith("-")) <= 1:
-            return runner.run_lossless([head] + args, config, strategy="ls")
-        return runner.run_passthrough([head] + args)
+        if all(arg in _LS_FLAGS or not arg.startswith("-") for arg in args):
+            if sum(1 for arg in args if not arg.startswith("-")) <= 1:
+                return runner.run_lossless(cmd, config, strategy="ls")
+        return runner.run_passthrough(cmd)
     if len(args) > 1:
-        return runner.run_passthrough([head] + args)
+        return runner.run_passthrough(cmd)
+
     cmd = [head, "-1"] + args
-    # A missing binary is rc 127 like a shell (TK-61); a synthetic result
-    # (exec failure, refusal, timeout) carries only actx's own message.
     result = runner.execute(cmd)
-    if getattr(result, "actx_synthetic", False):
-        print(result.stderr, end="", file=sys.stderr)
-        return result.returncode
-    if result.returncode != 0:
-        return runner.run_passthrough([head] + args)
-
+    path = args[0] if args else "."
+    if result.returncode:
+        return runner.deliver_listing(cmd, result, None, config, strategy="ls")
     try:
-        path = args[0] if args else "."
-        if os.path.isfile(path) and not os.path.isdir(path):
-            print(os.path.basename(path))
-            return 0
-
-        entries = [line for line in result.stdout.split("\n") if line]
-        dirs = []
-        files = []
-        for entry in entries:
-            if os.path.isdir(os.path.join(path, entry)):
-                dirs.append(entry)
-            else:
-                files.append(entry)
-        dirs.sort()
-        files.sort()
-
-        display = path.rstrip("/")
-        remaining = 0
-        if config.get("ultra_compact"):
-            if len(entries) <= 30:
-                shown = dirs + files
-                remaining = 0
-            else:
-                shown = dirs[:10] + files[:10]
-                remaining = len(entries) - len(shown)
-            out = ["%s/ (%d): %s" % (display, len(entries), " ".join(shown))]
-            if remaining:
-                out.append("... (%d more)" % remaining)
-        else:
-            out = ["%s/ (%d)" % (display, len(entries))]
-            if len(entries) <= 30:
-                out.extend("  " + entry for entry in dirs + files)
-            else:
-                shown_dirs = dirs[:10]
-                shown_files = files[:10]
-                out.extend("  " + entry for entry in shown_dirs + shown_files)
-                remaining = len(entries) - len(shown_dirs) - len(shown_files)
-                out.append("  ... (%d more)" % remaining)
-        text = runner.mask_text("\n".join(out))
-        extra = 0
-        if remaining:
-            # Entries omitted: the full listing stays recoverable (TK-61).
-            tee_path = runner.tee_listing(cmd, result, text, config)
-            extra = len("[full output: %s]\n" % tee_path) if tee_path else 0
-        else:
-            print(text)
-        runner.record_compacted(cmd, result, text, "ls", extra_bytes=extra)
-        return 0
+        output, omitted = _ls_view(result.stdout, path, config.get("ultra_compact"))
     except Exception:
-        return runner.raw_fallback(result)
+        output, omitted = None, False
+    return runner.deliver_listing(cmd, result, output, config, strategy="ls", omitted=omitted)
+
+
+def _ls_view(stdout, path, compact):
+    if not os.path.isdir(path):
+        return None, False
+    entries = stdout.removesuffix("\n").split("\n") if stdout else []
+    if len(entries) > 30:
+        return None, True
+    dirs = []
+    files = []
+    for entry in entries:
+        pathname = os.path.join(path, entry)
+        if not entry or not os.path.lexists(pathname):
+            return None, False
+        (dirs if os.path.isdir(pathname) else files).append(entry)
+    shown = sorted(dirs) + sorted(files)
+    label = "%s/ (%d)" % (path.rstrip("/"), len(entries))
+    if compact and all(not any(char.isspace() for char in entry) for entry in shown):
+        return label + (": " + " ".join(shown) if shown else "") + "\n", False
+    return "\n".join([label, *("  " + entry for entry in shown)]) + "\n", False
 
 
 def run_find(args, config):
-    if any(arg in _FIND_PASSTHROUGH for arg in args):
-        return runner.run_passthrough(["find"] + args)
     cmd = ["find"] + args
+    if any(arg in _FIND_PASSTHROUGH for arg in args):
+        return runner.run_passthrough(cmd)
     result = runner.execute(cmd)
-    if result.returncode != 0:
-        # Partial results survive a failing exit (TK-61).
-        runner.print_lossless_stdout(cmd, result, config)
-        return result.returncode
-    if len(result.stdout) <= 200:
-        runner.print_raw(result)
-        runner.record_raw(cmd, result, "find")
-        return result.returncode
-
+    stdout = result.stdout
+    if result.returncode or len(stdout) <= 200:
+        return runner.deliver_listing(cmd, result, None, config, strategy="find")
     try:
-        dirs = {}
-        for line in result.stdout.split("\n"):
-            if not line:
-                continue
-            dirname, basename = os.path.split(line)
-            dirs.setdefault(dirname, []).append(basename)
-
-        total_dirs = len(dirs)
-        out = []
-        omitted = total_dirs > 200
-        for dirname, names in list(dirs.items())[:200]:
-            names = sorted(set(names))
-            out.append("%s (%d):" % (dirname, len(names)))
-            out.extend("  " + name for name in names[:10])
-            if len(names) > 10:
-                out.append("  ... (%d more)" % (len(names) - 10))
-                omitted = True
-        if total_dirs > 200:
-            out.append("... (%d more dirs)" % (total_dirs - 200))
-        text = runner.mask_text("\n".join(out))
-        extra = 0
-        if omitted:
-            # Entries omitted: the full listing stays recoverable (TK-61).
-            tee_path = runner.tee_listing(cmd, result, text, config)
-            extra = len("[full output: %s]\n" % tee_path) if tee_path else 0
-        elif out:
-            print(text)
-        runner.record_compacted(cmd, result, text, "find", extra_bytes=extra)
-        return 0
+        output, omitted = _find_view(stdout)
     except Exception:
-        return runner.raw_fallback(result)
+        output, omitted = None, False
+    return runner.deliver_listing(cmd, result, output, config, strategy="find", omitted=omitted)
+
+
+def _find_view(stdout):
+    dirs = {}
+    for line in stdout.removesuffix("\n").split("\n"):
+        dirname, basename = os.path.split(line)
+        if not basename or os.path.join(dirname, basename) != line:
+            return None, False
+        dirs.setdefault(dirname, []).append(basename)
+
+    if len(dirs) > 200 or any(len(names) > 10 for names in dirs.values()):
+        return None, True
+    output = []
+    for dirname, names in dirs.items():
+        output.append("%s (%d):" % (dirname, len(names)))
+        output.extend("  " + name for name in sorted(names))
+    return "\n".join(output) + "\n", False
 
 
 def run_gls(args, config):

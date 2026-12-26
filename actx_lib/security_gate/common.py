@@ -2,15 +2,13 @@
 
 SecurityDecision result type, the allow sentinel, the argv-unwrapping
 helpers used by every T-level check module (actx-prefix / wrapper-command /
-run-prefix stripping), and the regexes + tables shared by two or more
-T-level modules. Bodies below are unchanged from the pre-split monolith
-(``git show 4383931:actx_lib/security_gate.py``) - see
-tools/ast_identity_check.py.
+run-prefix stripping), and the regexes + tables shared by T-level modules.
 """
 
 from collections import namedtuple
 import os
 import re
+import shlex
 
 from actx_lib import cli_families
 
@@ -18,6 +16,38 @@ from actx_lib import cli_families
 SecurityDecision = namedtuple("SecurityDecision", ["decision", "reason", "category"])
 
 _DECISION_ALLOW = SecurityDecision(decision="allow", reason=None, category=None)
+
+
+Confirmation = namedtuple("Confirmation", ["operation", "rule", "decision", "public_reason"])
+
+
+class _AskDecision(SecurityDecision):
+    """The first decision stays available through the public three-field API."""
+
+    def __new__(cls, decision, reason, category, confirmations=()):
+        result = super().__new__(cls, decision, reason, category)
+        result.confirmations = tuple(confirmations)
+        return result
+
+
+def _record_ask(asks, decision, *operation, rule=None, public_reason=None):
+    nested = getattr(decision, "confirmations", ())
+    if nested:
+        asks.extend(
+            Confirmation(operation + item.operation, item.rule, item.decision, item.public_reason)
+            for item in nested
+        )
+    else:
+        reason = decision.reason if public_reason is None else public_reason
+        asks.append(Confirmation(operation, rule or decision.category, decision, reason))
+
+
+def _confirmed_asks(asks):
+    if not asks:
+        return None
+    confirmations = tuple(dict.fromkeys(asks))
+    return _AskDecision(*confirmations[0].decision, confirmations=confirmations)
+
 
 _WRAPPER_COMMANDS = {
     "env",
@@ -51,13 +81,21 @@ _RE_EXFIL_VARS = re.compile(
     r"\$\{?(?:[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASS|PASSWORD|AUTH|CREDENTIAL|OPENAI|ANTHROPIC|AWS|GITHUB|DATABASE_URL|STRIPE)[A-Z0-9_]*)\}?",
     re.IGNORECASE,
 )
+_SENSITIVE_HINT_LITERALS = (
+    ".env", ".ssh", "id_", "credentials", "shadow", "gshadow", "sudoers",
+    "passwd", "password", "token", "key", "cert", ".pem", ".pfx", ".p12",
+    ".pkcs12", ".kdbx", ".netrc", ".npmrc", ".pypirc", ".codex-global-state",
+    ".kube", "~", "$", "/etc", "/proc/", "pgpass", "my.cnf", "snowsql",
+    "databrickscfg", "mcp.json", "key.properties", "wrangler", "gcloud",
+    "vercel", "netlify", "supabase", "flyctl", ".fly", "railway", "clerk",
+    "tfstate", "tfvars", "auth.json", "claude_desktop_config", "claude.json",
+    "config/mcp",
+)
+_SENSITIVE_HINT_PATTERNS = (
+    r"\benv\b", r"\.e[\w?*]{2}", r"\[[a-z0-9]\]", r"application[ /]support/claude",
+)
 _RE_SENSITIVE_QUICK_CHECK = re.compile(
-    r"(?:\.env|\benv\b|\.e[\w?*]{2}|\.ssh|id_|credentials|shadow|gshadow|sudoers|passwd|password|token|key|cert|\.pem|\.pfx|\.p12|\.pkcs12|\.kdbx|\.netrc|\.npmrc|\.pypirc|\.codex-global-state|\.kube|~|\$|/etc|\[[a-z0-9]\]|/proc/"
-    r"|pgpass|my\.cnf|snowsql|databrickscfg|mcp\.json|key\.properties|wrangler|gcloud|vercel|netlify|supabase|flyctl|\.fly|railway|clerk|tfstate|tfvars|auth\.json|claude_desktop_config"
-    # TK-48: without these the home records above are dead code — the absolute
-    # forms below match no other alternative, and _is_sensitive_path early-
-    # returns on a failed quick check before consulting _PROTECTED_PATHS.
-    r"|claude\.json|config/mcp|application[ /]support/claude)",
+    "|".join((*map(re.escape, _SENSITIVE_HINT_LITERALS), *_SENSITIVE_HINT_PATTERNS)),
     re.IGNORECASE,
 )
 
@@ -86,30 +124,39 @@ def _matches_new_secret_substrings(text: str) -> bool:
     return any(kw in low for kw in _NEW_SECRET_QUICK_CHECK_SUBSTRINGS)
 
 
-# TK-63 (perf): the IGNORECASE alternation above scans ~0.2 us per char and
-# is the single hot spot on 4 KB commands. For ASCII text the same pattern
-# matched case-sensitively against text.lower() accepts the same strings
-# (the pattern has no uppercase literal; lower() keeps ASCII length), and
-# `\benv\b` written as `env(?<!\wenv)\b` lets every branch start with a
-# literal. Non-ASCII text keeps the IGNORECASE regex (Unicode case folding).
-_RE_SENSITIVE_QUICK_CHECK_LOWER = re.compile(
-    _RE_SENSITIVE_QUICK_CHECK.pattern.replace(r"\benv\b", r"env(?<!\wenv)\b")
-)
+# The ASCII prefilter searches fixed strings directly. Only hints with
+# character classes or word boundaries need a regular expression. The
+# IGNORECASE expression still handles Unicode folding for both callers.
+_RE_SENSITIVE_QUICK_CHECK_LOWER = re.compile("|".join(_SENSITIVE_HINT_PATTERNS))
+_SENSITIVE_HINT_LITERALS_LOWER = _SENSITIVE_HINT_LITERALS + _NEW_SECRET_QUICK_CHECK_SUBSTRINGS
 
 
 def _quick_check_hit(text: str) -> bool:
     if text.isascii():
         low = text.lower()
-        return bool(_RE_SENSITIVE_QUICK_CHECK_LOWER.search(low)) or any(
-            kw in low for kw in _NEW_SECRET_QUICK_CHECK_SUBSTRINGS
+        if any(kw in low for kw in _SENSITIVE_HINT_LITERALS_LOWER):
+            return True
+        return any(marker in low for marker in ("env", ".e", "[", "application")) and bool(
+            _RE_SENSITIVE_QUICK_CHECK_LOWER.search(low)
         )
     return bool(_RE_SENSITIVE_QUICK_CHECK.search(text)) or _matches_new_secret_substrings(text)
 
 
 def _strip_redirection(token: str) -> str:
     """Strip leading/trailing shell redirection and background symbols."""
-    clean = _RE_STRIP_REDIRECTION.sub("", token)
-    return clean.strip("&; \t")
+    if token and (token[0] in "0123456789<>" or token[-1] in "&;\n"):
+        token = _RE_STRIP_REDIRECTION.sub("", token)
+    return token.strip("&; \t")
+
+
+_RE_SHLEX_SPECIAL = re.compile(r"""['"\\\x0b\x0c\x1c-\x1f]""")
+
+
+def _split_shell_words(text: str) -> list[str]:
+    """Equivalent to POSIX shlex.split for ASCII without quoting or escapes."""
+    if text.isascii() and _RE_SHLEX_SPECIAL.search(text) is None:
+        return text.split()
+    return shlex.split(text, posix=True)
 
 
 def _strip_actx_prefix(tokens: list[str]) -> list[str] | None:
@@ -136,8 +183,22 @@ def _strip_actx_prefix(tokens: list[str]) -> list[str] | None:
     return tokens[idx:]
 
 
+class _GateTokens(list):
+    """One operation's argv, with the unwrapped argv shared by its checks."""
+
+    __slots__ = ("unwrapped", "argv")
+
+    def __init__(self, tokens):
+        super().__init__(tokens)
+        self.unwrapped = None
+        self.argv = None
+
+
 def _unwrap_tokens(tokens: list[str]) -> list[str]:
     """Strip actx invocations, wrapper commands and env assignments."""
+    original = tokens if isinstance(tokens, _GateTokens) else None
+    if original is not None and original.unwrapped is not None:
+        return original.unwrapped
     stripped = _strip_actx_prefix(tokens)
     if stripped is not None:
         tokens = stripped
@@ -176,8 +237,19 @@ def _unwrap_tokens(tokens: list[str]) -> list[str]:
         rest = tokens[idx:] if idx < len(tokens) else []
         split = cli_families.run_prefix_split(rest)
         if split is None:
-            return rest + consumed_prefix
+            unwrapped = rest + consumed_prefix if consumed_prefix else rest
+            if original is not None:
+                original.argv = rest
+                original.unwrapped = unwrapped
+            return unwrapped
         inner_argv, consumed = split
         consumed_prefix += consumed
         tokens = inner_argv
         idx = 0
+
+
+def _operation_tokens(tokens):
+    """The effective program argv, without values belonging to its wrappers."""
+    shared = tokens if isinstance(tokens, _GateTokens) else _GateTokens(tokens)
+    _unwrap_tokens(shared)
+    return shared.argv

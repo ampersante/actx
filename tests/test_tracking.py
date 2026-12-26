@@ -36,11 +36,8 @@ class TrackingTests(unittest.TestCase):
 
     def test_schema_has_command_text_and_no_legacy_names(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             tracking.record(["git", "status"], "git", 100, 50, 0)
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(self._db_path(home.name))
         columns = [row[1] for row in conn.execute("PRAGMA table_info(calls)")]
         conn.close()
@@ -53,11 +50,8 @@ class TrackingTests(unittest.TestCase):
 
     def test_record_stores_command_text(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             tracking.record(["git", "status"], "git", 10, 5, 0)
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(self._db_path(home.name))
         row = conn.execute("SELECT command_text FROM calls").fetchone()
         conn.close()
@@ -66,8 +60,7 @@ class TrackingTests(unittest.TestCase):
 
     def test_insert_without_command_text_uses_default(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             conn = tracking.connect()
             conn.execute(
                 "INSERT INTO calls (command_hash, category, bytes_before, "
@@ -77,8 +70,6 @@ class TrackingTests(unittest.TestCase):
             )
             conn.commit()
             conn.close()
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(self._db_path(home.name))
         row = conn.execute("SELECT command_text FROM calls").fetchone()
         conn.close()
@@ -87,12 +78,9 @@ class TrackingTests(unittest.TestCase):
 
     def test_command_hash_is_reproducible(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             tracking.record(["git", "status"], "git", 10, 5, 0)
             tracking.record(["git", "status"], "git", 10, 5, 0)
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(self._db_path(home.name))
         rows = list(conn.execute("SELECT command_hash FROM calls"))
         conn.close()
@@ -141,25 +129,15 @@ class TrackingTests(unittest.TestCase):
 
     def test_env_disable_skips_write(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        os.environ["ACTX_TRACKING"] = "0"
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name, ACTX_TRACKING="0"):
             tracking.record(["git", "status"], "git", 10, 5, 0, strategy="git.status")
-        finally:
-            del os.environ["HOME"]
-            del os.environ["ACTX_TRACKING"]
         self.assertFalse(os.path.exists(self._db_path(home.name)))
         home.cleanup()
 
     def test_set_enabled_false_skips_write(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        tracking.set_enabled(False)
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name), mock.patch.object(tracking, "_ENABLED", False):
             tracking.record(["git", "status"], "git", 10, 5, 0)
-        finally:
-            tracking.set_enabled(True)
-            del os.environ["HOME"]
         self.assertFalse(os.path.exists(self._db_path(home.name)))
         home.cleanup()
 
@@ -169,11 +147,8 @@ class TrackingTests(unittest.TestCase):
 
     def test_strategy_is_stored(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             tracking.record(["git", "status"], "git", 10, 5, 0, strategy="git.status")
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(self._db_path(home.name))
         row = conn.execute("SELECT strategy FROM calls").fetchone()
         conn.close()
@@ -182,8 +157,7 @@ class TrackingTests(unittest.TestCase):
 
     def test_retention_deletes_old_rows_keeps_new(self):
         home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = home.name
-        try:
+        with mock.patch.dict(os.environ, HOME=home.name):
             conn = tracking.connect()
             conn.execute(
                 "INSERT INTO calls (command_hash, category, bytes_before, "
@@ -194,8 +168,6 @@ class TrackingTests(unittest.TestCase):
             conn.commit()
             conn.close()
             tracking.record(["git", "status"], "git", 10, 5, 0, strategy="git.status")
-        finally:
-            del os.environ["HOME"]
         conn = sqlite3.connect(self._db_path(home.name))
         rows = list(conn.execute("SELECT command_hash FROM calls"))
         conn.close()
@@ -203,6 +175,19 @@ class TrackingTests(unittest.TestCase):
         expected = hashlib.sha1("git status".encode("utf-8")).hexdigest()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], expected)
+
+    def test_zero_retention_keeps_old_and_text_limit_is_in_characters(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home):
+            tracking.set_retention_days(0)
+            with mock.patch.object(time, "time", return_value=1):
+                tracking.record(["tool", "я" * 4200], "tool", 1, 1, 0)
+            tracking.record(["/local/tool", "private"], "/local/tool", 2, 2, 0, store_text=False)
+            conn = tracking.connect()
+            try:
+                rows = conn.execute("SELECT category, command_text FROM calls ORDER BY timestamp").fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(rows, [("tool", "tool " + "я" * 4091), ("/local/tool", "")])
 
 
 if __name__ == "__main__":

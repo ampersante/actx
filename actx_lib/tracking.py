@@ -93,11 +93,30 @@ def connect():
     return conn
 
 
+# Reports quantify recorded byte changes. Old rows have no measurement
+# version, so even a recent selection cannot prove end-to-end delivery.
+SIZE_COLUMNS = (
+    "COUNT(*) AS calls, "
+    "COALESCE(SUM(bytes_before), 0) AS raw, "
+    "COALESCE(SUM(MAX(0, bytes_before - bytes_after)), 0) AS gross_saved_bytes, "
+    "COALESCE(SUM(bytes_before - bytes_after), 0) AS net_saved_bytes, "
+    "COUNT(*) FILTER (WHERE bytes_before > bytes_after) AS decreased, "
+    "COUNT(*) FILTER (WHERE bytes_before < bytes_after) AS increased, "
+    "COUNT(*) FILTER (WHERE bytes_before = bytes_after) AS unchanged"
+)
+
+
+def size_fields(row):
+    return {k: int(row[k]) for k in (
+        "calls", "gross_saved_bytes", "net_saved_bytes", "decreased", "increased", "unchanged"
+    )}
+
+
 def record(cmd, category, bytes_before, bytes_after, exit_code, passthrough=0, strategy="",
            store_text=True):
-    """Store an aggregate; never the full command. store_text=False keeps the
-    command out of history (e.g. secret-bearing output); the column is NOT NULL
-    so an empty string is written. Fail-open: any storage
+    """Store sizes and up to 4096 characters of space-joined argv locally.
+    store_text=False blanks the text only. The category (possibly a path)
+    and command hash remain. Fail-open: any storage
     error is silently ignored so it cannot affect the command's exit code."""
     if not is_enabled():
         return

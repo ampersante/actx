@@ -111,12 +111,11 @@ class JsonValueMaskingTests(unittest.TestCase):
 class GenericRunRedactionTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
-        os.environ["HOME"] = self.home.name
+        self.enterContext(mock.patch.dict(os.environ, HOME=self.home.name))
         os.environ.pop("ACTX_TRACKING", None)
 
     def tearDown(self):
         os.environ.pop("ACTX_TRACKING", None)
-        del os.environ["HOME"]
         self.home.cleanup()
 
     def _command_text(self):

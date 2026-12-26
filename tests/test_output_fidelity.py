@@ -209,19 +209,20 @@ class _Harness(unittest.TestCase):
                 "tracking": {"enabled": False, "history_days": 90},
             }, handle)
 
-    def dispatch(self, argv, rc=0, text=RAW_TEXT, data=RAW_BYTES,
-                 err_text=ERR_TEXT, err_data=ERR_BYTES, raise_exc=None):
-        """cli.main(['actx'] + argv) with runner._spawn mocked: text-mode
-        calls get str streams, bytes-mode calls bytes. Returns (rc, stdout
-        bytes, stderr bytes, executed argvs)."""
+    def dispatch(self, argv, rc=0, text=None, data=None,
+                 err_text=None, err_data=None, raise_exc=None):
+        """Return rc, the bytes on both CLI streams, and executed argvs."""
         calls = []
+        if data is None:
+            data = RAW_BYTES if text is None else text.encode("utf-8")
+        if err_data is None:
+            err_data = ERR_BYTES if err_text is None else err_text.encode("utf-8")
 
         def fake(cmd, *args, **kwargs):
             calls.append(list(cmd))
             if raise_exc is not None:
                 raise raise_exc
-            if kwargs.get("text"):
-                return subprocess.CompletedProcess(cmd, rc, text, err_text)
+            self.assertIs(kwargs.get("text"), False)
             return subprocess.CompletedProcess(cmd, rc, data, err_data)
 
         out_b, err_b = io.BytesIO(), io.BytesIO()
@@ -274,11 +275,11 @@ class FidelityTests(_Harness):
             with open(path, encoding="utf-8") as handle:
                 record = json.load(handle)
             self.assertEqual(
-                record["stdout"], redaction.redact_text(RAW_TEXT), path
+                record["stdout"].encode("utf-8", "surrogateescape"), RAW_BYTES, path
             )
 
     def test_every_argv_keeps_its_class_contract(self):
-        expected_log = _expand_collapse(_ANSI.sub("", RAW_TEXT))
+        expected_log = _expand_collapse(_ANSI.sub("", RAW_BYTES.decode("utf-8", "surrogateescape")))
         for argv in enumeration():
             cls = rewriter.output_class(argv)
             with self.subTest(argv=argv):
@@ -302,12 +303,15 @@ class FidelityTests(_Harness):
                         self.assertEqual(calls, [argv])
                         self.assertEqual(out, RAW_BYTES)
                         self.assertEqual(err, ERR_BYTES)
+                    elif argv == ["kubectl", "logs", "pod/web-abc", "-o", "json"]:
+                        self.assertEqual(calls, [argv])
+                        self.assertEqual((out, err), (RAW_BYTES, ERR_BYTES))
                     elif cls == "log":
                         self.assertEqual(calls, [argv])
-                        shown = out.decode("utf-8")
+                        shown = out.decode("utf-8", "surrogateescape")
                         self.assertIn("same  [×3]", shown)
                         self.assertEqual(_expand_collapse(shown), expected_log)
-                        self.assertEqual(err, ERR_TEXT.encode("utf-8"))
+                        self.assertEqual(err, ERR_BYTES)
                     else:
                         self.assertTrue(out.strip(), "empty summary stdout")
                         self._check_tee(argv, out, err)
@@ -635,23 +639,14 @@ class PrintRawMaskingTests(unittest.TestCase):
                 self.assertEqual(out, "ok\n[actx] masking failed; 1 lines withheld\n")
 
     def test_masking_error_tee_never_raw(self):
-        # Review fix (finding 3): the tee gets the same line-drop fallback.
         with tempfile.TemporaryDirectory() as tee_dir, mock.patch(
             "actx_lib.redaction._mask", side_effect=RuntimeError("x")
         ):
             path = runner._write_tee(
                 ["x"], "ok\npassword=s3cret\n", "token: abc\n", 3, tee_dir
             )
-            with open(path, encoding="utf-8") as handle:
-                raw = handle.read()
-        record = json.loads(raw)
-        self.assertNotIn("s3cret", raw)
-        self.assertNotIn("abc", raw)
-        self.assertEqual(
-            record["stdout"], "ok\n[actx] masking failed; 1 lines withheld\n"
-        )
-        self.assertEqual(record["stderr"], "[actx] masking failed; 1 lines withheld\n")
-        self.assertEqual(record["exit_code"], 3)
+            self.assertIsNone(path)
+            self.assertEqual(os.listdir(tee_dir), [])
 
 
 # ---------------------------------------------------------------------
@@ -739,7 +734,7 @@ class SecretsAlwaysMaskedTests(_Harness):
             data=SECRET_DATA, err_data=SECRET_ERR,
         )
         self.assertEqual(code, 2)
-        self.assertEqual(calls, [["ls", "-1", "d"], ["ls", "d"]])
+        self.assertEqual(calls, [["ls", "-1", "d"]])
         self.assertEqual(out, _mask(SECRET_DATA))
         self.assertNotIn(b"abc123def", err)
 
@@ -895,7 +890,7 @@ class GlobalOptionClassTests(_Harness):
                 self.assertEqual(rewriter.output_class(argv), cls)
 
     def test_dispatch_follows_the_verb_class(self):
-        expected_log = _expand_collapse(_ANSI.sub("", RAW_TEXT))
+        expected_log = _expand_collapse(_ANSI.sub("", RAW_BYTES.decode("utf-8", "surrogateescape")))
         for argv, cls in self.CASES:
             if cls == "summary":
                 continue
@@ -907,7 +902,7 @@ class GlobalOptionClassTests(_Harness):
                     self.assertEqual(out, RAW_BYTES)
                     self.assertEqual(err, ERR_BYTES)
                 else:
-                    shown = out.decode("utf-8")
+                    shown = out.decode("utf-8", "surrogateescape")
                     self.assertIn("same  [×3]", shown)
                     self.assertEqual(_expand_collapse(shown), expected_log)
 

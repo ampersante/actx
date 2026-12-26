@@ -10,6 +10,9 @@ what the gate must evaluate in addition to its line-based path:
   redirection operators as separate tokens); dialect variants of a unit
   (zsh `=cmd`, bash brace expansion, `$"..."`) follow it with variant_of
   set;
+* each original unit's source span, argument words with quote and expansion
+  provenance, and redirections; each heredoc body records its exact source
+  span and the offset of the redirection that received it;
 * nested - texts the shell executes in another way than a unit shows
   them (substitution and process-substitution bodies, the alternative
   `$( (...) )` reading of arithmetic, a here-string fed to a shell);
@@ -45,9 +48,13 @@ __all__ = ["Unit", "Nested", "ParsedCommand", "parse_command", "extract_substitu
 # Unit: sep_before is str | None; variant_of int | None; multiline tuple[str, ...]
 # (word values with a quote, backslash or newline-like char; see _RE_BODY_CHARS).
 Unit = namedtuple(
-    "Unit", ("text", "pos", "sep_before", "variant_of", "dyn_head", "multiline"),
-    defaults=(None, False, ()),
+    "Unit",
+    ("text", "pos", "sep_before", "variant_of", "dyn_head", "multiline", "end", "words", "redirections"),
+    defaults=(None, False, (), None, (), ()),
 )
+Word = namedtuple("Word", ("value", "raw", "pos", "end", "quoted", "expands", "glob"))
+Redirection = namedtuple("Redirection", ("operator", "pos", "end", "target"))
+Heredoc = namedtuple("Heredoc", ("redirect_pos", "body_start", "body_end", "quoted", "strip_tabs"))
 Nested = namedtuple("Nested", ("text", "kind", "pos"))
 # units: list[Unit]; nested: list[Nested]; the heredoc sets and
 # function_names: frozenset[str] (heredoc_quoted_lines: bodies of
@@ -63,8 +70,10 @@ ParsedCommand = namedtuple(
         "heredoc_quoted_lines",
         "heredoc_unquoted_lines",
         "function_names",
+        "heredocs",
+        "heredoc_offsets_complete",
     ),
-    defaults=(frozenset(), frozenset(), frozenset()),
+    defaults=(frozenset(), frozenset(), frozenset(), (), True),
 )
 
 
@@ -102,6 +111,7 @@ _RE_PARAM_RUN = re.compile(r"[^{}'\"\\$`]+")
 _RE_ARITH_RUN = re.compile(r"[^()'\"\\$`\n]+")
 _RE_ANSI_RUN = re.compile(r"[^'\\]+")
 _RE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SUB_ARGUMENTS = re.compile(r"(?:[A-Za-z0-9_./:-]++[ \t]++)++")
 # Options of a wrapper that take the next word as their value (the value is
 # an operand, not the command word); env's are shared with common.
 _WRAPPER_VALUE_OPTIONS = {
@@ -188,16 +198,30 @@ class _Word:
         self.variants_ok = variants_ok
         # The text of an unquoted literal word (reserved words, fd
         # prefixes; `\`+newline already removed), else None.
-        self.kw = _value(pieces) if all(p[0] == "L" and not p[3] for p in pieces) else None
+        if len(pieces) == 1:
+            piece = pieces[0]
+            self.kw = piece[2] if piece[0] == "L" and not piece[3] else None
+        else:
+            self.kw = _value(pieces) if all(p[0] == "L" and not p[3] for p in pieces) else None
 
     def plain(self):
         return self.kw is not None
+
+    def facts(self, base):
+        pos = base + self.start
+        return Word(
+            self.kw if self.kw is not None else _value(self.pieces),
+            self.raw, pos, pos + len(self.raw),
+            any(piece[3] for piece in self.pieces),
+            any(piece[0] == "X" for piece in self.pieces),
+            any(not piece[3] and any(c in piece[2] for c in "*?[") for piece in self.pieces),
+        )
 
 
 class _Ctx:
     __slots__ = (
         "nested", "heredoc_lines", "heredoc_quoted_lines", "heredoc_unquoted_lines",
-        "function_names", "variants", "no_alt", "steps",
+        "heredocs", "heredoc_offsets_complete", "function_names", "variants", "no_alt", "steps",
     )
 
     def __init__(self, no_alt=False):
@@ -205,6 +229,8 @@ class _Ctx:
         self.heredoc_lines = set()
         self.heredoc_quoted_lines = set()
         self.heredoc_unquoted_lines = set()
+        self.heredocs = []
+        self.heredoc_offsets_complete = True
         self.function_names = set()
         self.variants = 0
         self.no_alt = no_alt
@@ -212,7 +238,7 @@ class _Ctx:
 
 
 class _Parser:
-    def __init__(self, text, ctx, base=0, depth=0, in_sub=0):
+    def __init__(self, text, ctx, base=0, depth=0, in_sub=0, ranges=True):
         self.s = text
         self.n = len(text)
         self.i = 0
@@ -220,6 +246,7 @@ class _Parser:
         self.base = base
         self.depth = depth
         self.in_sub = in_sub
+        self.ranges = ranges
         self.pending = []
         self.sep = None
         self.term = None
@@ -407,6 +434,16 @@ class _Parser:
                 add(self._redirect("", _REDIR_OPS))
                 continue
             # A word.
+            # Inside a substitution this pass only locates the body. Once
+            # command and function positions are past, literal arguments
+            # ending in blanks need no word objects. Charge each word as
+            # usual. The gate evaluates the intact body separately.
+            if self.in_sub and not closed and len(cur) >= 2 and not self._cmdpos(cur):
+                plain = _SUB_ARGUMENTS.match(s, i)
+                if plain:
+                    self.ctx.steps += len(plain.group().split())
+                    self.i = plain.end()
+                    continue
             w = self._word("n")
             j = self.i
             if (
@@ -639,7 +676,7 @@ class _Parser:
         w = self._word("n")
         if op in ("<<", "<<-"):
             quoted = any(p[3] for p in w.pieces)
-            self.pending.append((_value(w.pieces), quoted, op == "<<-"))
+            self.pending.append((_value(w.pieces), quoted, op == "<<-", op_pos))
         return ("r", prefix + op, w, op_pos)
 
     def _heredocs(self):
@@ -651,7 +688,7 @@ class _Parser:
             return
         s, n = self.s, self.n
         pending, self.pending = self.pending, []
-        for delim, quoted, strip in pending:
+        for delim, quoted, strip, op_pos in pending:
             body_start = self.i
             while True:
                 j = s.find("\n", self.i)
@@ -670,10 +707,18 @@ class _Parser:
                     else:
                         self.ctx.heredoc_unquoted_lines.add(stripped)
                 self.i = j + 1
+            if self.ranges:
+                self.ctx.heredocs.append(Heredoc(
+                    self.base + op_pos, self.base + body_start, self.base + body_end, quoted, strip,
+                ))
+            else:
+                self.ctx.heredoc_offsets_complete = False
             if not quoted and body_end > body_start:
                 body = s[body_start:body_end]
                 if "$" in body or "`" in body:
-                    p = _Parser(body, self.ctx, self.base + body_start, self.depth + 1, self.in_sub)
+                    p = _Parser(
+                        body, self.ctx, self.base + body_start, self.depth + 1, self.in_sub, self.ranges,
+                    )
                     p._scan_expansions()
 
     def _scan_expansions(self):
@@ -721,6 +766,8 @@ class _Parser:
                 self.ctx.heredoc_lines |= ctx.heredoc_lines
                 self.ctx.heredoc_quoted_lines |= ctx.heredoc_quoted_lines
                 self.ctx.heredoc_unquoted_lines |= ctx.heredoc_unquoted_lines
+                self.ctx.heredocs.extend(ctx.heredocs)
+                self.ctx.heredoc_offsets_complete &= ctx.heredoc_offsets_complete
                 k = p.i
                 continue
             k += 1
@@ -739,6 +786,8 @@ class _Parser:
             if m:
                 pieces.append(_lit(m.group()))
                 self.i = m.end()
+                if self.i < n and s[self.i] in " \t\n":
+                    break
                 continue
             c = s[i]
             if c == "'":
@@ -922,7 +971,10 @@ class _Parser:
         self.i = j + 1
         body = "".join(buf)
         self._enter()
-        p = _Parser(body, self.ctx, self.base + i + 1, self.depth, self.in_sub + 1)
+        p = _Parser(
+            body, self.ctx, self.base + i + 1, self.depth, self.in_sub + 1,
+            self.ranges and body == s[i + 1:j],
+        )
         p.parse_list(None)
         self.depth -= 1
         self._add_nested(body, "backtick", i)
@@ -1116,7 +1168,14 @@ class _Parser:
         )
         raws = [w.raw for w in words]
         text, dyn = _assemble(cur, raws, ())
-        records = [(text, pos, sep, dyn, multiline, None)]
+        word_facts = tuple(word.facts(self.base) for word in words)
+        redirections = tuple(
+            Redirection(it[1], self.base + it[3], target.end, target)
+            for it in cur if it[0] == "r" for target in (it[2].facts(self.base),)
+        )
+        last_word = cur[-1][1] if cur[-1][0] == "w" else cur[-1][2]
+        end = self.base + last_word.start + len(last_word.raw)
+        records = [(text, pos, sep, dyn, multiline, None, end, word_facts, redirections)]
         present = set()
         for w in words:
             if w.variants_ok:
@@ -1137,7 +1196,7 @@ class _Parser:
             text, dyn = _assemble(cur, raws, reading)
             if text not in seen:
                 seen.add(text)
-                records.append((text, pos, sep, dyn, multiline, True))
+                records.append((text, pos, sep, dyn, multiline, True, end, (), redirections))
         return records
 
 
@@ -1350,20 +1409,29 @@ def _parse_simple(text):
     m = _RE_FAST_LINE.fullmatch(text)
     if m is None:
         return None
-    words = _RE_FAST_WORD.findall(m.group(1))
-    if words[0] in _RESERVED:
+    matches = list(_RE_FAST_WORD.finditer(text, m.start(1), m.end(1)))
+    if matches[0].group() in _RESERVED:
         return None
+    words = []
+    facts = []
     bodies = ()
-    for i, w in enumerate(words):
-        c = w[0]
-        if c == "'" or c == '"':
-            value = w[1:-1]
+    for match in matches:
+        raw = match.group()
+        quoted = raw[0] in ("'", '"')
+        value = raw[1:-1] if quoted else raw
+        word = raw
+        if quoted:
             if _RE_BODY_CHARS.search(value):
                 bodies += (value,)
-            quoted = shlex.quote(value)
-            words[i] = "'" + value + "'" if quoted in _RESERVED else quoted
+            word = shlex.quote(value)
+            if word in _RESERVED:
+                word = "'" + value + "'"
+        words.append(word)
+        glob = not quoted and any(c in value for c in "*?[")
+        facts.append(Word(value, raw, match.start(), match.end(), quoted, False, glob))
     joined = " ".join(words)
-    return ParsedCommand([Unit(joined, m.start(1), None, None, False, bodies)], [], frozenset(), joined)
+    unit = Unit(joined, m.start(1), None, None, False, bodies, m.end(1), tuple(facts), ())
+    return ParsedCommand([unit], [], frozenset(), joined)
 
 
 def parse_command(text):
@@ -1381,12 +1449,12 @@ def parse_command(text):
         units = []
         canonical = []
         origin = None
-        for t, pos, sep, dyn, multiline, is_variant in records:
+        for t, pos, sep, dyn, multiline, is_variant, end, words, redirections in records:
             if is_variant:
-                units.append(Unit(t, pos, sep, origin, dyn, multiline))
+                units.append(Unit(t, pos, sep, origin, dyn, multiline, end, words, redirections))
                 continue
             origin = len(units)
-            units.append(Unit(t, pos, sep, None, dyn, multiline))
+            units.append(Unit(t, pos, sep, None, dyn, multiline, end, words, redirections))
             if canonical:
                 canonical.append(";" if sep in (None, "\n") else sep)
             canonical.append(t)
@@ -1399,12 +1467,17 @@ def parse_command(text):
             frozenset(ctx.heredoc_quoted_lines),
             frozenset(ctx.heredoc_unquoted_lines),
             frozenset(ctx.function_names),
+            tuple(ctx.heredocs),
+            ctx.heredoc_offsets_complete,
         )
     except Exception:
         return None
 
 
-def extract_substitutions(text):
+_SUBST_SYNTAX = re.compile(r"""[\\'"`$<>()]""")
+
+
+def extract_substitutions(text, *, with_offsets=False):
     """Bodies of every `$(...)`, backtick, `<(...)` and `>(...)` found by a
     plain quote-aware scan (for the caller's fallback when parse_command
     returns None), or None when they do not balance or a quote is left
@@ -1418,6 +1491,10 @@ def extract_substitutions(text):
         stack = [["top", 0, 0]]
         i, n = 0, len(text)
         while i < n:
+            match = _SUBST_SYNTAX.search(text, i)
+            if match is None:
+                break
+            i = match.start()
             c = text[i]
             frame = stack[-1]
             kind = frame[0]
@@ -1449,7 +1526,7 @@ def extract_substitutions(text):
                         frame[2] += 1
                     elif c == ")":
                         if frame[2] == 0:
-                            found.append((frame[1], text[frame[1]:i]))
+                            found.append((frame[1], text[frame[1]:i], True))
                             stack.pop()
                             i += 1
                             continue
@@ -1466,12 +1543,15 @@ def extract_substitutions(text):
                     return None
                 # The shell runs the de-escaped body (nested backticks).
                 esc = r'\\([`\\$"])' if kind == "dq" else r"\\([`\\$])"
-                found.append((i + 1, re.sub(esc, r"\1", text[i + 1:j])))
+                raw = text[i + 1:j]
+                body = re.sub(esc, r"\1", raw)
+                found.append((i + 1, body, body == raw))
                 i = j + 1
                 continue
             i += 1
         if len(stack) != 1:
             return None
-        return [body for _, body in sorted(found)]
+        found.sort()
+        return found if with_offsets else [body for _, body, _ in found]
     except Exception:
         return None

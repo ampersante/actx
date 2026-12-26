@@ -157,6 +157,64 @@ class TestRunnerParserTests(unittest.TestCase):
         self.assertNotIn("PASS src/foo.test.js", out)
         self.assertNotIn("adds two numbers", out)
 
+    def test_jest_pass_only_count_is_reported_as_five(self):
+        stdout = (
+            "PASS src/foo.test.js\n"
+            "Test Suites: 1 passed, 1 total\n"
+            "Tests:       5 passed, 5 total\n"
+            "Time:        1 s\n"
+        )
+        self.assertEqual(test_runner_filter.compact(stdout, "jest"), "0 failed, 5 passed")
+        self.assert_report(
+            test_runner_filter.run_jest, ["jest"], 0, stdout, "known warning\n"
+        )
+
+    def assert_report(self, entry, cmd, rc, stdout, stderr):
+        result = subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("actx_lib.runner.execute", return_value=result):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = entry(cmd[1:], CONFIG)
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (rc, stdout, stderr))
+
+    def test_go_package_results_do_not_imply_a_test_count(self):
+        stdout = "ok   example.invalid/module 0.123s\n?    example.invalid/empty [no test files]\n"
+        self.assertEqual(test_runner_filter.compact(stdout, "go"), stdout)
+        self.assert_report(
+            test_runner_filter.run_go_test, ["go", "test", "./..."], 0, stdout, ""
+        )
+
+    def test_unknown_and_failed_reports_retain_their_diagnostics(self):
+        for cmd, entry, rc, stdout, stderr in (
+            (
+                ["jest"], test_runner_filter.run_jest, 0,
+                "Reporter v99\nall test workers reached their barrier", "setup warning",
+            ),
+            (
+                ["go", "test"], test_runner_filter.run_go_test, 1,
+                "FAIL  example.invalid/module [build failed]\n",
+                "module.go:14:9: undefined: f\n",
+            ),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assert_report(entry, cmd, rc, stdout, stderr)
+
+    def test_pytest_quiet_progress_preserves_mixed_outcomes_and_crlf(self):
+        cmd = ["pytest", "-q"]
+        totals = "13 passed, 1 skipped, 1 xfailed, 2 xpassed in 0.13s\r\n"
+        raw = "........s.....xXX [100%]\r\n" + totals
+        expected = ".×8s.×5xXX [100%]\r\n" + totals
+        result = subprocess.CompletedProcess(cmd, 0, raw, "")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("actx_lib.runner.execute", return_value=result):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = test_runner_filter.run_pytest(cmd[1:], CONFIG)
+        self.assertEqual((code, out.getvalue(), err.getvalue()), (0, expected, ""))
+
+    def test_pytest_progress_without_confirmed_footer_remains_literal(self):
+        stdout = "tests/test_unfamiliar.py .......... [100%]\nresult: complete\n"
+        self.assert_report(test_runner_filter.run_pytest, ["pytest"], 0, stdout, "")
+
     def test_vitest_keeps_failures_and_counter(self):
         out = test_runner_filter.compact(VITEST, "vitest")
         self.assertIn("src/bar.test.ts", out)
@@ -189,13 +247,14 @@ def _fail_open(run_fn, args, tool):
     ):
         with redirect_stdout(out), redirect_stderr(err):
             rc = run_fn(args, CONFIG)
+    raiser.assert_called_once_with("raw stdout\n")
     return rc, out.getvalue(), err.getvalue()
 
 
 class TestRunnerFailOpenTests(unittest.TestCase):
     def test_pytest_fails_open(self):
         rc, out, err = _fail_open(
-            test_runner_filter.run_pytest, [], "pytest"
+            test_runner_filter.run_failures, ["pytest"], "pytest"
         )
         self.assertEqual(rc, 0)
         self.assertEqual(out, "raw stdout\n")
@@ -203,7 +262,7 @@ class TestRunnerFailOpenTests(unittest.TestCase):
 
     def test_cargo_test_fails_open(self):
         rc, out, err = _fail_open(
-            test_runner_filter.run_cargo_test, ["test"], "cargo"
+            test_runner_filter.run_failures, ["cargo", "test"], "cargo"
         )
         self.assertEqual(rc, 0)
         self.assertEqual(out, "raw stdout\n")
@@ -211,21 +270,21 @@ class TestRunnerFailOpenTests(unittest.TestCase):
 
     def test_go_test_fails_open(self):
         rc, out, err = _fail_open(
-            test_runner_filter.run_go_test, ["test"], "go"
+            test_runner_filter.run_failures, ["go", "test"], "go"
         )
         self.assertEqual(rc, 0)
         self.assertEqual(out, "raw stdout\n")
         self.assertEqual(err, "raw stderr\n")
 
     def test_jest_fails_open(self):
-        rc, out, err = _fail_open(test_runner_filter.run_jest, [], "jest")
+        rc, out, err = _fail_open(test_runner_filter.run_failures, ["jest"], "jest")
         self.assertEqual(rc, 0)
         self.assertEqual(out, "raw stdout\n")
         self.assertEqual(err, "raw stderr\n")
 
     def test_vitest_fails_open(self):
         rc, out, err = _fail_open(
-            test_runner_filter.run_vitest, [], "vitest"
+            test_runner_filter.run_failures, ["vitest"], "vitest"
         )
         self.assertEqual(rc, 0)
         self.assertEqual(out, "raw stdout\n")
@@ -246,7 +305,7 @@ class TestRunnerFailOpenTests(unittest.TestCase):
             side_effect=RuntimeError("boom"),
         ):
             with redirect_stdout(out), redirect_stderr(err):
-                rc = test_runner_filter.run_pytest([], CONFIG)
+                rc = test_runner_filter.run_failures(["pytest"], CONFIG)
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), "raw stdout\n")
         self.assertEqual(err.getvalue(), "raw stderr\n")

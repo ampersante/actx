@@ -10,7 +10,7 @@ $ git status        →   $ actx git status
 
 ![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB)
 ![Stdlib only](https://img.shields.io/badge/dependencies-none-brightgreen)
-![Tests](https://img.shields.io/badge/tests-1482%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-1526%20passed-brightgreen)
 
 ---
 
@@ -56,9 +56,9 @@ M (3):
 - **L7 Security Gatekeeper (`actx hook`)** — deterministic PreToolUse guard (<0.02ms latency) that intercepts dangerous commands before execution. Blocks credential exposure (`.env`, `~/.ssh/id_rsa`, AWS/GCP keys, Keychain), network exfiltration (`curl -d @.env`, `nc`/`socat`), pipe-to-interpreter obfuscation, OS destruction (`rm -rf /`), and insecure package registries. Requests human confirmation (`ask`) on destructive git operations (`git push --force`, `git reset --hard`), on dangerous push forms and pushes to a protected branch (`main`/`master` plus your `protected_branches`), and on one class of external mutations — deploys, publishes and remote-state writes (`docker push`, `helm install|upgrade`, mutating `kubectl` verbs, `terraform import`, cloud deploy/remove verbs, `gh api` mutating methods, `npm`/`uv`/`gem`/`twine` publishes, non-GET `curl`/`wget`, `make`/`npm run`/`just` deploy targets, and similar). A flag written as `--flag=value` counts as the flag being present.
 - **Auto-rewrite (observational + narrow mutators)** — observational CLI (`git` RO, `ls`/`grep`/`find`/`wc`/…, test runners, linters without write flags, `docker`/`kubectl`/`gh` RO, …) plus a narrow mutator allow-list (`git add|commit|pull|fetch`; `git push` is left alone — the hook returns no verdict on an ordinary push, so the host's own confirmation stays in force and push output is not compressed; package installs left the list and always ask for confirmation). Safety is metachar/exec/fail-open/write-flag rejects (`--fix`, `ruff format`, …), not “read-only only”. No lexer; no `python3`/`aws` auto-rewrite.
 - **Exact exit codes** — the original command's exit code is preserved, including `git status` returning `128` outside a repo and `grep` returning `1` for no matches.
-- **Stderr never hidden** — a compacted command (tests, linters, installers) prints its stderr after the summary, secret values masked: whole on failure; on success whole up to 20 lines, longer stderr keeps its warning/error/URL lines plus one `[actx] N stderr lines hidden; full output: <tee path>` line (`actx run --failures` stays silent on a green run).
+- **Diagnostics** — automatic summaries keep masked stderr, including warnings on success. Explicit selectors such as `actx run --failures` still select only the requested information.
 - **Lossless filenames** — `git status`, `ls`, and `find` compress the format, not the names.
-- **Tee for recovery** — truncated or failed output is saved to `~/.local/share/actx/tee` as JSON (secret values masked); a truncated result is always saved and its tee path printed.
+- **Optional recovery copies** — eligible calls can save their masked streams as JSON under `~/.local/share/actx/tee`. A rotating copy can expire, so automatic size limits keep unique data inline.
 - **Fail-open everywhere** — hooks, adapters, and filters never throw into the agent on an error (the OpenCode plugin's deliberate throw on a security-gate deny is OpenCode's only way to block a command); on any error they pass the command through unchanged and the output through with secret values masked (if masking itself fails, lines that may carry a secret are withheld and a marker line says how many). Point-wise exception (TK-70): if the gate itself fails on an already-parsed irreversible command, the hook returns `ask` (category `T6_GATE_ERROR`; OpenCode asks through its permission prompt, pi `deny`, Antigravity `force_ask`) instead of passing it through; malformed input without a command and a host timeout/kill stay fail-open. The Hermes hook entry is registered with `fail_closed: true` (an owner decision): a missing or broken actx blocks the tool call instead of letting it through (see ³).
 - **Escape hatch** — `ACTX_BYPASS=1` or a `bypass_commands` entry runs the matching command unfiltered (byte-for-byte except masked secret values), preserving the exit code.
 - **Stdlib only** — Python 3.14 standard library. No pip, no brew, no network, no telemetry.
@@ -96,8 +96,8 @@ After installation, restart the agent.
 ### Via curl (release tarball)
 
 ```bash
-curl -fsSL https://github.com/ampersante/actx/archive/refs/tags/v2.20.0.tar.gz | tar xz
-cd actx-2.20.0
+curl -fsSL https://github.com/ampersante/actx/archive/refs/tags/v2.21.0.tar.gz | tar xz
+cd actx-2.21.0
 bash install.sh
 ```
 
@@ -168,15 +168,15 @@ actx --help
 
 | Command | Behavior |
 |---|---|
-| `actx git status` | Compact grouped status: `* branch`, `M (n):`, `?? (n):` |
+| `actx git status` | Branch header and grouped two-column Git status. X is the index and Y is the worktree. Spaces matter. |
 | `actx git diff [args]` | Output byte-for-byte except masked secret values |
-| `actx git log [args]` | `git log --oneline` output |
+| `actx git log [args]` | Requested history including commit messages. Use `git log -n 50 --oneline` for a short view. |
 | `actx ls [path]` | Directories first, then files, grouped by path |
 | `actx grep [args] <pattern> [path...]` | Output byte-for-byte except masked secret values |
 | `actx find [args]` | Groups paths by directory |
 | `actx wc/head/tail/sort/uniq [args]` | Read-only; output byte-for-byte except masked secret values |
 | `actx read <file> [--level minimal]` | Strips full-line comments for known extensions |
-| `actx run <cmd...>` | Generic wrapper: lossless collapse, explicit truncation marker (a truncation always tees and prints the tee path), tee on failure |
+| `actx run <cmd...>` | Generic wrapper with repeat collapsing, format detection and optional recovery copies |
 | `actx run --digest <cmd...>` | Head+tail with skipped-line count; use for large `python3` output |
 | `actx gain` | Savings summary: calls, bytes/≈tokens, %, top categories and strategies |
 | `actx gain --breakdown` | Savings composition by compression strategy |
@@ -221,7 +221,7 @@ agent adapter (hook / plugin / rules)
 actx hook [--agent X]   →  deny | ask | allow + "actx <command>" | nothing
       │
       ▼
-actx CLI: parse → route → execute (exec-array) → filter → print → tee
+actx CLI: parse → route → execute (exec-array) → mask and format → optional tee → print → record sizes
       │
       ▼
 compact output + original exit code
@@ -269,7 +269,7 @@ cache). Under `--dangerously-skip-permissions` Antigravity still honours a hook
 - **OpenCode** checks its own `permission` rules against the command *after* the plugin has rewritten it. So the git mutators (`git add|commit|pull|fetch`) are left unrewritten, and your rules such as `shell:git commit*` still match them. On OpenCode ≥ 2.3 a gate `ask` (e.g. `git push --force`) becomes a real permission prompt carrying the actx reason — the plugin records the verdict by tool-call id in `execute.before` and raises it in `ctx.permission.hook("evaluate")`; `session.permissions: "prompt"` (the default) must stay on. A shell call that reaches the permission hook without a record is asked (`actx verdict missing`), never run silently. On OpenCode 2.0–2.2 there is no permission channel: a gate `ask` falls back to the deny throw. Not covered: user-typed `!cmd`, the `execute` tool (code-mode bridge for catalog/MCP tools), MCP tools.
 - **Devin** also checks its rules after the hook. `git add`/`commit`/`pull`/`fetch` are allowed without being rewritten, so a matching `deny` rule of yours still wins. A gate `ask` prompts; `devin -p` rejects it. An ordinary `git push` gets no answer, so Devin's own confirmation prompt applies (`devin -p` rejects it). Mutator forms actx cannot rewrite (`git -C dir push`) also get Devin's default prompt, which `-p` rejects. `~/.config/devin/config.json` (or `$XDG_CONFIG_HOME/devin/config.json`) is merged in place and keeps mode 0600; if it contains comments or an unexpected shape, `actx init` leaves it untouched, exits 1 and prints the entry to add by hand.
 - **pi** never asks the human: a gate `ask` becomes a deny with the reason `actx security gate (pi: no confirmation channel) …`, so the agent sees why and continues. An ordinary `git push` gets no answer from actx and runs unmodified (pi has no confirmation system). The extension goes to `$PI_CODING_AGENT_DIR/extensions/actx.ts` (default `~/.pi/agent/extensions/actx.ts`). Not covered: user-typed `!cmd`.
-- **`git push` on every harness (TK-70).** An ordinary push — destination not protected, no `--mirror`/`--tags`/`--follow-tags`/`--all`/`--branches`/`--prune`/`--delete`/`-d`/`:dst` refspec and no wildcard refspec — gets no verdict from actx: empty output on Claude Code, Codex, ZCode, OpenCode, Devin, pi, Hermes and dsh, and a fallthrough `ask` on Antigravity (`agy -p --dangerously-skip-permissions` auto-approves it — a known limit until TK-66). Push output is not compressed on any host: a live probe showed no guarantee that an `updatedInput` without a verdict keeps the host's confirmation window. Dangerous push forms and a destination in `main`/`master` (or your `protected_branches`) ask.
+- **`git push` on every harness (TK-70).** An ordinary push — destination not protected, no `--mirror`/`--tags`/`--follow-tags`/`--all`/`--branches`/`--prune`/`--delete`/`-d`/`:dst` refspec and no wildcard refspec — gets no verdict from actx: empty output on Claude Code, Codex, ZCode, OpenCode, Devin, pi, Hermes and dsh, and a fallthrough `ask` on Antigravity (the owner's alias adds the skip-permissions flag, so it auto-approves — a known limit until TK-66). Push output is not compressed on any host: a live probe showed no guarantee that an `updatedInput` without a verdict keeps the host's confirmation window. Dangerous push forms and a destination in `main`/`master` (or your `protected_branches`) ask.
 - In OpenCode and Devin, a rule of yours on an observational command (e.g. `git log*`) no longer matches once actx rewrites it to `actx git log …`.
 - Devin with the Tier-2 rules file only (no hook): `devin -p` rejects a rewritten `actx git status` as "requires confirmation"; add an allow rule for `actx *`. Since actx 2.13.0 Devin is wired as a Tier-1 hook instead.
 
@@ -279,10 +279,8 @@ cache). Under `--dangerously-skip-permissions` Antigravity still honours a hook
 
 ### Headless runs
 
-- A blocked command does not fail the run: Claude `-p`, Codex `exec` and `agy -p` all exit 0 and report success. The denial is visible only in `permission_denials[]` (Claude JSON output), in `denied_actions` and stderr (agy), or in the model's reply (Codex).
+- A blocked command does not fail the run: Claude `-p` and Codex `exec` both exit 0 and report success. The denial is visible only in `permission_denials[]` (Claude JSON output) or in the model's reply (Codex).
 - Codex silently runs `exec` without the hook after the hook definition changes, until you trust it again via `/hooks`.
-- `agy -p` with `--dangerously-skip-permissions` auto-approves a gate `ask`/`force_ask`; a `deny` still blocks.
-- `agy -p` without that flag turns a command that actx neither rewrites nor decides into a soft refusal unless an allow rule of yours covers it. A control run without actx was not made: it needs edits under `~/.gemini/`.
 - OpenCode: a user-typed `!cmd` bypasses plugins, so actx neither rewrites nor gates it.
 
 `actx init` merges — it never overwrites your configuration files. `actx init --show` lists status, and `actx init --uninstall` removes only the actx entry.
@@ -314,14 +312,15 @@ Created automatically on first run at `~/.config/actx/config.json`:
 - `tee.mode`: `failures` (default), `always`, or `never`.
 - `bypass_commands`: list of command names (first token) that run unfiltered, e.g. `["git"]`. Environment variable `ACTX_BYPASS=1` bypasses filtering for the current call only.
 - `protected_branches`: extra branches a `git push` must ask about; always includes `main` and `master` (the list only adds). A missing key, a non-list value or a read error falls back to `["main", "master"]`.
-- A truncated result (line cap or long-line clip) always tees regardless of `enabled`/`mode`, and the tee path is printed.
-- Tee files are `~/.local/share/actx/tee/<unix_ts>_<sha1(command)[:8]>.log`, kept to 100 files.
+- A size limit can trigger a recovery copy. Each copy needs both complete masked streams within 10 MiB each. A failed or oversized copy leaves the safe output inline.
+- Recovery files use unique names in the tee directory. Only the most recent 100 are retained. Content routes skip tee. If masking fails on a machine-readable stream, actx withholds the unsafe stream and avoids an incomplete copy. A diagnostic can only be sent when stderr is available for text.
 
 ## Analytics
 
-Local-only, on by default. `actx` records every proxied command as an aggregate into a single SQLite file `~/.local/share/actx/history.db`:
+Tracking is local and on by default. For observed calls, `~/.local/share/actx/history.db` stores the following fields.
 
-- `sha1(command)` and `category` (first token) — never full commands or arguments;
+- `command_text` holds up to 4096 characters of arguments joined with spaces. Original shell quoting is lost. This can include private paths and arguments, even when output looks harmless. Sensitive output or a masking failure suppresses this field.
+- The command hash and `category` (the first token, possibly a path) remain even when the text is empty.
 - `strategy` — which compression path ran (`git.status`, `git.diff`, `ls`, `grep`, `read`, `test`, `passthrough`, …);
 - `bytes_before/after`, exit code, timestamp.
 
@@ -329,15 +328,15 @@ The directory is `0700` and the database is `0600`, so only your user can read i
 
 Views:
 
-- `actx gain` — total saved bytes, approximate tokens (`bytes / 4`), savings %, top categories and strategies.
+- `actx gain` reports smaller, larger and equal outputs. Gross savings count reductions only. Net savings subtract growth. The legacy JSON fields `total_saved_bytes`, `saved_bytes`, `estimated_tokens` and percentages use gross savings. The token estimate divides bytes by four. Actual model tokens are unknown.
 - `actx gain --breakdown` — full composition by strategy.
 - `actx gain --graph|--history|--daily` and `--format json`.
 - `actx discover` / `actx session`.
 - `actx insights [--days N] [--top N] [--json]` — orchestration analytics: repeated calls, failures, passthrough candidates, and conservative suggestions.
 - `actx insights --verbose-commands` — top passthrough heads by raw output volume with a suggested compact-flag convention (from the shared conventions table; heads without a convention show no advice). Reports are head-level: `command_text` never appears in the advisor.
-- `actx insights` adoption report — for the wave-1/2 heads (cloud CLIs, docker/kubectl/helm, mobile toolchains, data stack): share of compressed calls among actx-mediated calls (calls bypassing actx are not observed; internal refusals/timeouts, exit 124/125, are excluded from both terms).
+- `actx insights` shows routing and actual size changes for supported heads. The legacy JSON fields `compressed` and `adoption_pct` measure use of filtered routes. Equal-size results count as unchanged. Adoption excludes exits 124 and 125. Repeated calls, failures and suggestions can display stored arguments. Treat these reports as private.
 
-The history database stores the local command text (`command_text`, capped at 4096 chars) while the tool is personal; it is planned to shrink back to `sha1` only after learning from the data. See `journal.md`.
+Reports compare recorded sizes. The baseline is the captured child output, which may already reflect modified options such as porcelain status. The size of an unmodified run is unknown. New CLI measurements include bytes written on both streams, hints and recovery links. Old rows may omit diagnostics and carry no measurement version. Historical delivery to the agent is unknown even in a recent selection.
 
 Control:
 
@@ -347,7 +346,7 @@ Control:
 - `actx tracking clear` — delete the database.
 - Rows older than `tracking.history_days` (default 90) are pruned on write; set `0` to keep forever.
 
-Error/exception paths are not recorded (they produce no savings); `tree` is not recorded (no subprocess); passthrough calls are recorded under `passthrough`.
+Commands outside actx, disabled tracking, synthetic refusals, internal timeouts and in-process listings without child output do not provide new size observations. Failed commands with captured output can contribute to growth. Storage errors can leave gaps.
 
 Failed cloud-CLI calls print an advisory stderr hint (auth: run login manually; rate limit: retry with a pause) — advisory only: exit codes are never altered, the hint never enters tee files, and contextual forms only (`HTTP 401`, `rate limit`) are matched, so a failing test line like `assert response.status_code == 429` never triggers one.
 

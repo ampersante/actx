@@ -51,142 +51,177 @@ def _run(run_fn, args, result, passthrough=None):
     return rc, out.getvalue(), err.getvalue()
 
 
-class MaskSecretColumnsTests(unittest.TestCase):
-    def test_secret_column_masked_width_preserved(self):
-        masked = data_filter._mask_secret_columns(SECRET_TABLE)
-        # every line keeps its exact width (pipe positions unmoved)
-        for orig, new in zip(SECRET_TABLE.split("\n"), masked.split("\n")):
-            self.assertEqual(len(orig), len(new), (orig, new))
-        self.assertNotIn("hunter2", masked)
-        self.assertIn("keep this", masked)
-        self.assertIn("***", masked)
-
-    def test_short_values_mask_to_same_length(self):
-        masked = data_filter._mask_secret_columns(SECRET_TABLE)
-        row2 = masked.split("\n")[4]
-        self.assertNotIn("x ", row2.replace("| x ", ""))  # 'x' alone never survives
-        self.assertIn("*", row2)
-
-    def test_no_secret_header_is_passthrough_identity(self):
-        self.assertIs(
-            data_filter._mask_secret_columns(NO_SECRET_TABLE), NO_SECRET_TABLE
-        )
-
-    def test_text_without_tables_unchanged(self):
-        text = "plain text\nno pipes at all\n"
-        self.assertIs(data_filter._mask_secret_columns(text), text)
-
-    def test_non_string_unchanged(self):
-        self.assertIsNone(data_filter._mask_secret_columns(None))
-
-    def test_error_fails_open_to_input(self):
-        text = SECRET_TABLE
-        with mock.patch.object(
-            data_filter, "_is_frame", side_effect=RuntimeError("boom")
+class SqlColumnMaskTests(unittest.TestCase):
+    def test_inline_key_does_not_consume_adjacent_fixed_width_columns(self):
+        for table in (
+            "+--------------+-----+\n| note         | id  |\n+--------------+-----+\n"
+            "| password: x1 | 007 |\n+--------------+-----+\n",
+            " note         | id\n--------------+-----\n password: x1 | 007\n(1 row)\n",
+            "┌──────────────┬─────┐\n│ note         │ id  │\n├──────────────┼─────┤\n"
+            "│ password: x1 │ 007 │\n└──────────────┴─────┘\n",
         ):
-            self.assertIs(data_filter._mask_secret_columns(text), text)
+            with self.subTest(table=table):
+                masked = data_filter.mask_sql_columns(table, ["psql", "-c", "SELECT 1"])
+                self.assertNotIn("x1", masked)
+                self.assertIn("007", masked)
+                self.assertEqual(len(masked), len(table))
 
+    def test_fixed_width_inline_value_keeps_other_facts_in_the_same_cell(self):
+        cmd = ["psql", "-c", "SELECT 1"]
+        for note, expected in (("trace_id=123 secret=fixture", "trace_id=123 secret=***"),
+                               ("password:", "password:"), ("password: fixture", "password: ***"),
+                               ("secret=x keep=007", "secret=* keep=007")):
+            with self.subTest(note=note):
+                border = "+" + "-" * 30 + "+-----+\n"
+                table = border + f"|{'note':30}| id  |\n" + border
+                raw = table + f"|{note:30}| 007 |\n" + border
+                self.assertEqual(data_filter.mask_sql_columns(raw, cmd),
+                                 table + f"|{expected:30}| 007 |\n" + border)
 
-class SqlCompactTests(unittest.TestCase):
-    def test_table_compacts_with_masked_secret_column(self):
-        out = data_filter._sql_compact(SECRET_TABLE)
-        lines = out.splitlines()
-        self.assertEqual(lines[0], "id,password,note")
-        self.assertEqual(lines[1], "1,***,keep this")
-        self.assertNotIn("hunter2", out)
+    def test_distinct_records_are_not_one_json_assignment(self):
+        cmd = ["psql", "-c", "SELECT note FROM t"]
+        for rows in ([' "password"', ' : "public"'],
+                     [' "password"', ' : {', ' "n": "public"', ' }']):
+            table = " note\n--------------\n" + "\n".join(rows) + f"\n({len(rows)} rows)\n"
+            self.assertEqual(data_filter.mask_sql_columns(table, cmd), table)
+        with self.assertRaises(ValueError):
+            data_filter.mask_sql_columns(table.replace("(4 rows)", "(1 row)"), cmd)
 
-    def test_unframed_output_falls_back_to_value_masking(self):
-        text = " id | password \n----+----------\n  1 | hunter2\n(1 row)\n"
-        out = data_filter._sql_compact(text)
-        # No frame -> no table compaction; value masking (redact_text)
-        # finds no key/value form here: the header is a column name
-        # (content), and the bare value in its own cell carries no key -
-        # documented approximation: column-level masking needs frames.
-        # (TK-61 C1; was: the header line dropped by line redaction, the
-        # value line kept - the value survived before as well.)
-        self.assertEqual(out, text)
+    def test_multiline_token_still_protected_across_counted_records(self):
+        from actx_lib import redaction
 
-    def test_pipe_value_raw_fallback_documented_limitation(self):
-        # A pipe inside the VALUE makes the row ragged: the column mask
-        # skips the row and compact_table refuses the whole table. Value
-        # masking finds no key/value form in a table cell, so the header
-        # (a column name, content) and a secret VALUE with a pipe survive -
-        # documented approximation (column-level masking needs parseable
-        # frames), same class as the Q2 pattern-redaction gap.
-        text = (
-            "+----+----------+\n"
-            "| id | password |\n"
-            "+----+----------+\n"
-            "|  1 | a|b      |\n"
-            "+----+----------+\n"
+        fixture = next(row[3] for row in redaction._FORMAT_ROWS if row[0] == "pem-private-key")
+        table = " note\n-------------------------------------\n" + fixture + "\n(3 rows)\n"
+        with self.assertRaises(ValueError):
+            data_filter.mask_sql_columns(table, ["psql", "-c", "SELECT note FROM t"])
+
+    def test_fixed_width_secrets_mask_with_the_original_structure(self):
+        expected = SECRET_TABLE.replace("hunter2", "***    ").replace("| x ", "| * ")
+        self.assertEqual(data_filter.mask_sql_columns(SECRET_TABLE), expected)
+        self.assertEqual(data_filter.mask_sql_columns(NO_SECRET_TABLE), NO_SECRET_TABLE)
+
+    def test_redact_outside_tables_and_preserve_inline_context(self):
+        cmd = ["psql", "-c", "SELECT 1"]
+        outside = "trace=123 password=fixture\n"
+        text = outside + NO_SECRET_TABLE + outside + NO_SECRET_TABLE + outside
+        masked = data_filter.mask_sql_columns(text, cmd)
+        self.assertNotIn("fixture", masked)
+        self.assertEqual(masked.count("trace=123"), 3)
+        self.assertEqual(masked.count(NO_SECRET_TABLE), 2)
+        cmd = ["psql", "-A", "-F", "‹", "-c", "SELECT 1"]
+        masked = data_filter.mask_sql_columns("note‹id\ntrace=123 password=fixture‹007\n", cmd)
+        self.assertNotIn("fixture", masked)
+        self.assertIn("trace=123", masked)
+        self.assertEqual(masked.splitlines()[1].split("‹")[1:], ["007"])
+
+    def test_csv_mask_keeps_record_boundaries_quoting_null_and_measurements(self):
+        raw = (
+            'token_count,"password",note\r\n'
+            '007,"x,y"," padded "\r\n'
+            '000,"one\ntwo","x,""y"""\r\n'
+            '001,,NULL\r\n'
+            '002,"",""\r\n'
+            '003,last,tail'
         )
-        out = data_filter._sql_compact(text)
-        self.assertEqual(out, text)  # TK-61 C1: header kept (was: dropped)
-        self.assertIn("a|b", out)  # pinned limitation: ragged row survives
+        expected = raw.replace('"x,y"', '"***"').replace('"one\ntwo"', '"***"')
+        expected = expected.replace("003,last", "003,***")
+        cmd = ["psql", "--csv", "-c", "SELECT * FROM users"]
+        self.assertEqual(data_filter.mask_sql_columns(raw, cmd), expected)
+
+    def test_csv_modes_with_header_and_wrappers(self):
+        cases = (
+            ["psql", "-P", "format=csv", "-c", "SELECT * FROM users"],
+            ["/usr/bin/psql", "--pset=format=csv", "-c", "SELECT * FROM users"],
+            ["uv", "run", "sqlite3", "-csv", "-header", ":memory:", "SELECT 1"],
+            ["duckdb", "-header", "--csv", ":memory:", "SELECT 1"],
+        )
+        raw = "password,id\nxsecret,007\n"
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(data_filter.is_sql(cmd))
+                self.assertEqual(
+                    data_filter.mask_sql_columns(raw, cmd), "password,id\n***,007\n"
+                )
+
+    def test_csv_headerless_data_is_preserved(self):
+        raw = "password,id\nvisible,007\n"
+        for cmd in (
+            ["psql", "--csv", "-tq", "-c", "SELECT * FROM users"],
+            ["sqlite3", "-csv", "-noheader", ":memory:", "SELECT 1"],
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(data_filter.mask_sql_columns(raw, cmd), raw)
+
+    def test_csv_custom_delimiter_and_unaligned_ambiguity(self):
+        raw = 'password;token_count\r\n"local;value";007\r\n'
+        for cmd in (["psql", "--csv", "-Pcsv_fieldsep=;", "-c", "SELECT 1"],
+                    ["sqlite3", "-header", "-csv", "-separator", ";", ":memory:", "SELECT 1"]):
+            self.assertEqual(data_filter.mask_sql_columns(raw, cmd), raw.replace("local;value", "***"))
+        with self.assertRaises(ValueError):
+            data_filter.mask_sql_columns("password|id\none|two|007\n", ["psql", "-A", "-c", "SELECT 1"])
+
+    def test_value_in_one_cell_cannot_mask_its_neighbor(self):
+        for mode in (["-A", "-F", ":"], ["--csv", "-Pcsv_fieldsep=:"]):
+            cmd = ["psql", *mode, "-c", "SELECT 1"]
+            for extra, value in (("", ""), (":password", ":local-fixture")):
+                raw = f"label:token_count{extra}\npassword:007{value}\n"
+                self.assertEqual(data_filter.mask_sql_columns(raw, cmd),
+                                 raw.replace("local-fixture", "***"))
+
+    def test_unquoted_masks_never_add_fields_or_records(self):
+        for sep, record in (("*", "\n"), ("|", "*"), ("**", "##"), ("|", ":::"),
+                            ("#", "*"), ("|", "\0"), ("\0", "\n"), ("‹", "\n")):
+            with self.subTest(sep=sep, record=record):
+                cmd = ["psql", "-A", "-F", sep, "-R", record, "-c", "SELECT 1"]
+                raw = (f"password{sep}token_count{sep}note{record}"
+                       f"fixture{sep}007{sep}password=hidden{record}")
+                masked = data_filter.mask_sql_columns(raw, cmd)
+                self.assertNotIn("fixture", masked)
+                self.assertNotIn("hidden", masked)
+                header, row, end = masked.split(record)
+                self.assertEqual(header, raw.split(record)[0])
+                self.assertEqual(end, "")
+                first, number, last = row.split(sep)
+                self.assertEqual(number, "007")
+                self.assertTrue(first and last)
+
+    def test_malformed_or_ambiguous_sensitive_csv_is_withheld(self):
+        for raw, cmd in (
+            ('password,id\n"unterminated,007\n', ["psql", "--csv", "-c", "SELECT 1"]),
+            (
+                "name,id\nalice,7\npassword,name\nraw_value,bob\n",
+                ["psql", "--csv", "-c", "SELECT 1", "-c", "SELECT 2"],
+            ),
+        ):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                data_filter.mask_sql_columns(raw, cmd)
 
 
 class RunSqlCliTests(unittest.TestCase):
-    def _result(self, stdout):
-        return subprocess.CompletedProcess(
-            ["psql", "-c", "SELECT ..."], 0, stdout, ""
-        )
+    def run_sql(self, run, args, rc, stdout, stderr):
+        result = subprocess.CompletedProcess(args, rc, stdout, stderr)
+        with mock.patch("actx_lib.runner._capture", return_value=result):
+            return _run(run, args[1:], result)
 
-    def test_payload_runs_table_compaction(self):
-        rc, out, _ = _run(
-            data_filter.run_psql, ["-c", "SELECT 1"], self._result(NO_SECRET_TABLE)
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "id,name\n1,alice\n")
-
-    def test_exit_code_preserved(self):
-        result = subprocess.CompletedProcess(
-            ["psql", "-c", "SELECT 1"], 2, "psql: error\n", ""
-        )
-        rc, out, _ = _run(data_filter.run_psql, ["-c", "SELECT 1"], result)
-        self.assertEqual(rc, 2)
-        self.assertIn("psql: error", out)
-
-    def test_repl_form_is_passthrough(self):
-        result = self._result("")
-        rc, out, err = _run(
-            data_filter.run_psql, ["mydb"], result, passthrough=99
-        )
-        self.assertEqual(rc, 99)
-
-    def test_sqlite3_positional_payload_compacts(self):
-        rc, out, _ = _run(
-            data_filter.run_sqlite3,
-            ["db.sqlite", "SELECT 1"],
-            self._result(NO_SECRET_TABLE),
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "id,name\n1,alice\n")
-
-    def test_duckdb_c_payload_compacts(self):
-        rc, out, _ = _run(
-            data_filter.run_duckdb, ["-c", "SELECT 1"], self._result(NO_SECRET_TABLE)
-        )
-        self.assertEqual(rc, 0)
-        self.assertIn("id,name", out)
-
-    def test_compaction_error_fails_open_raw(self):
-        result = self._result(SECRET_TABLE)
-        with mock.patch.object(
-            data_filter.ascii_table_filter,
-            "compact_table",
-            side_effect=RuntimeError("boom"),
+    def test_named_formats_preserve_unsummarized_output(self):
+        for head, run, args in (
+            ("psql", data_filter.run_psql, ["-c", "SELECT 1"]),
+            ("sqlite3", data_filter.run_sqlite3, ["db.sqlite", "SELECT 1"]),
+            ("duckdb", data_filter.run_duckdb, ["-c", "SELECT 1"]),
         ):
-            # _sql_compact itself does not catch compact_table errors: the
-            # runner.compacted_result contract fails open to raw output.
-            out = io.StringIO()
-            err = io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                with mock.patch(
-                    "actx_lib.runner.execute", return_value=result
-                ):
-                    rc = data_filter.run_psql(["-c", "SELECT 1"], CONFIG)
-        self.assertEqual(rc, 0)
-        self.assertEqual(out.getvalue(), SECRET_TABLE)
+            with self.subTest(head=head):
+                output = self.run_sql(run, [head, *args], 2, NO_SECRET_TABLE, "note\n")
+                self.assertEqual(output, (2, NO_SECRET_TABLE, "note\n"))
+
+    def test_unexpected_mask_error_never_reveals_raw_sql_values(self):
+        cmd = ["psql", "-c", "SELECT * FROM users"]
+        with mock.patch.object(
+            data_filter.ascii_table_filter, "mask_tables", side_effect=RuntimeError
+        ):
+            rc, stdout, stderr = self.run_sql(data_filter.run_psql, cmd, 2, SECRET_TABLE, "")
+        self.assertEqual(rc, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("masking failed", stderr)
 
 
 class RunTerraformTests(unittest.TestCase):
@@ -244,16 +279,13 @@ DBT_RUN_OUTPUT = """\
 
 
 class RunDbtTests(unittest.TestCase):
-    def test_run_compacts_failures_only(self):
+    def test_run_preserves_confirmed_totals_and_diagnostics(self):
         result = subprocess.CompletedProcess(
             ["dbt", "run"], 1, DBT_RUN_OUTPUT, ""
         )
         rc, out, _ = _run(data_filter.run_dbt, ["run"], result)
         self.assertEqual(rc, 1)
-        self.assertIn("ERROR creating sql view model", out)
-        self.assertIn("1 failed, 1 passed", out)
-        self.assertNotIn("OK created", out)
-        self.assertNotIn("Running with dbt", out)
+        self.assertEqual(out, DBT_RUN_OUTPUT)
 
     def test_test_and_build_use_profile(self):
         result = subprocess.CompletedProcess(["dbt", "test"], 1, DBT_RUN_OUTPUT, "")
@@ -261,7 +293,7 @@ class RunDbtTests(unittest.TestCase):
             with self.subTest(verb=verb):
                 rc, out, _ = _run(data_filter.run_dbt, [verb], result)
                 self.assertEqual(rc, 1)
-                self.assertIn("1 failed, 1 passed", out)
+                self.assertEqual(out, DBT_RUN_OUTPUT)
 
     def test_other_verb_is_passthrough(self):
         result = subprocess.CompletedProcess(["dbt", "compile"], 0, "x", "")
