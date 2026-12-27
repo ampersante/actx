@@ -30,8 +30,8 @@ Family record schema:
                    rewriter auto-prefixes them with "actx ".
   ask_specs     -- T6 ask specs (ordered token subsequences) merged verbatim
                    into security_gate.T6_ASK_TABLE.
-  stream_specs  -- streaming/interactive/secret-printing verb prefixes; the
-                   hang policy refuses them (never-wrap, exit 125).
+  stream_specs  -- verb prefix -> reason for refusing capture (exit 125).
+                   Reasons: stream, protected, interactive, or unknown.
   output        -- output class (TK-61) of a family whose rewrite spec is
                    generated from this table (rewrite_spec._family_spec):
                    "content" (bytes 1:1, secret values masked), "log"
@@ -68,11 +68,11 @@ FAMILIES = {
         # creates/updates remote environment variables.
         "ask_specs": (("deploy", "--prod"), ("remove",),
                       ("env", "pull"), ("env", "add")),
-        "stream_specs": (
-            ("env",),
-            ("logs", "-f"), ("logs", "--follow"),
-            ("dev",),
-        ),
+        "stream_specs": {
+            ("env",): "protected",
+            ("logs", "-f"): "stream", ("logs", "--follow"): "stream",
+            ("dev",): "unknown",
+        },
         "output": "summary",
         "output_verbs": {("logs",): "log"},
     },
@@ -83,14 +83,15 @@ FAMILIES = {
         "global_flags": (),
         "ro_verbs": (("status",), ("sites:list",)),
         "ask_specs": (("deploy",), ("delete",)),
-        "stream_specs": (
-            ("env",),
-            ("env:get",), ("env:list",), ("env:set",), ("env:unset",),
-            ("env:import",), ("env:export",), ("env:clone",),
-            ("watch",),
-            ("logs",),
-            ("dev",),
-        ),
+        "stream_specs": {
+            ("env",): "protected",
+            ("env:get",): "protected", ("env:list",): "protected",
+            ("env:set",): "protected", ("env:unset",): "protected",
+            ("env:import",): "protected", ("env:export",): "protected",
+            ("env:clone",): "protected",
+            ("watch",): "stream", ("logs",): "stream",
+            ("dev",): "unknown",
+        },
         "output": "summary",
     },
     # railway docs: `variables` prints environment values (secret-bearing),
@@ -100,13 +101,11 @@ FAMILIES = {
         "global_flags": (),
         "ro_verbs": (("whoami",), ("status",), ("list",)),
         "ask_specs": (("up",), ("delete",), ("remove",), ("down",)),
-        "stream_specs": (
-            ("variables",),
-            ("logs",),
-            ("connect",),
-            ("ssh",),
-            ("run",),
-        ),
+        "stream_specs": {
+            ("variables",): "protected", ("logs",): "stream",
+            ("connect",): "interactive", ("ssh",): "interactive",
+            ("run",): "unknown",
+        },
         "output": "summary",
     },
     # wrangler docs: `secret put` writes secret values and `secret bulk`
@@ -123,7 +122,7 @@ FAMILIES = {
         # `secret` family stays never-wrap via stream_specs).
         "ask_specs": (("deploy",), ("publish",), ("delete",),
                       ("secret", "put")),
-        "stream_specs": (("secret",), ("secret:bulk",)),
+        "stream_specs": {("secret",): "protected", ("secret:bulk",): "protected"},
         "output": "summary",
     },
     # supabase docs: global boolean flags --debug/--experimental/--yes/
@@ -133,7 +132,7 @@ FAMILIES = {
         "global_flags": ("--debug", "--experimental", "--yes", "--create-ticket"),
         "ro_verbs": (("status",), ("projects", "list")),
         "ask_specs": (("delete",), ("db", "reset")),
-        "stream_specs": (("secrets",),),
+        "stream_specs": {("secrets",): "protected"},
         "output": "summary",
     },
     # fly.io docs: top-level destructive verbs are `fly deploy` and
@@ -144,14 +143,12 @@ FAMILIES = {
         "global_flags": ("-i", "--interactive", "--verbose", "--json"),
         "ro_verbs": (("status",), ("apps", "list"), ("releases",)),
         "ask_specs": (("deploy",), ("apps", "destroy")),
-        "stream_specs": (
-            ("logs",),
-            ("ssh",),
-            ("proxy",),
-            ("console",),
-            ("secrets",),
-            ("tokens",),
-        ),
+        "stream_specs": {
+            ("logs",): "stream",
+            ("ssh",): "interactive", ("console",): "interactive",
+            ("proxy",): "unknown",
+            ("secrets",): "protected", ("tokens",): "protected",
+        },
         "output": "summary",
     },
     # gcloud docs: 2-token read-only sequences; `config` and `auth` families
@@ -165,7 +162,7 @@ FAMILIES = {
         # `storage rm` mutate remote state.
         "ask_specs": (("delete",), ("undeploy",), ("deploy",),
                       ("storage", "rm")),
-        "stream_specs": (("secrets",),),
+        "stream_specs": {("secrets",): "protected"},
         "output": "summary",
     },
     # docker (TK-41): global value flags (--context/-H/--host) are
@@ -191,7 +188,7 @@ FAMILIES = {
             ("system", "prune"), ("rm",), ("rmi",), ("compose", "down"),
             ("volume", "rm"), ("volume", "prune"), ("push",),
         ),
-        "stream_specs": (),
+        "stream_specs": {},
         "output": "summary",
         "output_verbs": {
             ("logs",): "log",
@@ -220,7 +217,7 @@ FAMILIES = {
                       ("patch",), ("rollout", "restart"), ("edit",),
                       ("debug",), ("cp",), ("label",), ("annotate",),
                       ("set",), ("create",), ("replace",), ("drain",)),
-        "stream_specs": (),
+        "stream_specs": {},
         # `get` is wholly content (no flag-dependent class: the table form
         # is a few lines, -o json|yaml must reach the agent 1:1).
         "output": "summary",
@@ -243,7 +240,7 @@ FAMILIES = {
                      ("history",)),
         "ask_specs": (("uninstall",), ("rollback",), ("install",),
                       ("upgrade",)),
-        "stream_specs": (("get", "values"),),
+        "stream_specs": {("get", "values"): "protected"},
         "output": "summary",
         "output_verbs": {
             ("template",): "content",
@@ -263,7 +260,7 @@ FAMILIES = {
         "global_flags": ("--format=json", "--format=prettyjson", "--debug_mode"),
         "ro_verbs": (("ls",), ("show",), ("head",), ("query", "--dry_run")),
         "ask_specs": (),
-        "stream_specs": (),
+        "stream_specs": {},
         "output": "summary",
         "output_verbs": {("show",): "content", ("head",): "content"},
     },
@@ -279,7 +276,7 @@ FAMILIES = {
                      ("graph",)),
         "ask_specs": (("apply",), ("destroy",), ("state",), ("plan", "-out"),
                       ("import",)),
-        "stream_specs": (),
+        "stream_specs": {},
     },
     # redis-cli (TK-43). Real redis commands are upper-case but the
     # protocol is case-insensitive, so every entry carries its lower-case
@@ -299,7 +296,7 @@ FAMILIES = {
         "ask_specs": (("FLUSHALL",), ("flushall",), ("FLUSHDB",),
                       ("flushdb",), ("config", "set"), ("CONFIG", "SET"),
                       ("Config", "Set")),
-        "stream_specs": (("GET",), ("get",)),
+        "stream_specs": {("GET",): "protected", ("get",): "protected"},
         # Every admitted verb prints data (key facts) -> content.
         "output": "content",
     },
@@ -354,9 +351,9 @@ FAMILIES = {
             ("secret", "set"), ("secret", "delete"),
             ("variable", "set"), ("variable", "delete"),
         ),
-        "stream_specs": (
-            ("run", "watch"), ("pr", "checks", "--watch"),
-        ),
+        "stream_specs": {
+            ("run", "watch"): "stream", ("pr", "checks", "--watch"): "stream",
+        },
     },
 }
 
@@ -455,6 +452,9 @@ ACTX_RUN_FLAGS = ("--errors", "--failures", "--digest")
 #   value_flags -- flags consuming the next token as their value.
 #   bool_flags  -- single-token boolean flags.
 # `--flag=value` forms of both are handled by the scanner itself.
+_UV_LONG_DEPENDENCY_OPTIONS = ("--with", "--with-editable", "--with-requirements")
+_UV_SHORT_DEPENDENCY_OPTION = "-w"
+
 RUN_PREFIXES = {
     # `uv run --help` (uv 0.9.x): every flag below verified as a real
     # value-taking or boolean flag of the run subcommand.
@@ -463,7 +463,7 @@ RUN_PREFIXES = {
         "value_flags": (
             "--extra", "--no-extra", "--group", "--no-group",
             "--only-group", "--env-file",
-            "--with", "--with-editable", "--with-requirements",
+            *_UV_LONG_DEPENDENCY_OPTIONS,
             "--package",
             "--index", "--default-index", "-i", "--index-url",
             "--extra-index-url", "-f", "--find-links",
@@ -516,57 +516,120 @@ RUN_PREFIXES = {
 }
 
 
-def run_prefix_split(tokens: list[str]) -> tuple[list[str], list[str]] | None:
-    """If tokens match a RUN_PREFIXES pattern, return (inner_argv, consumed).
+# uv 0.13.4 `uv help run` and `uv --help`. The additional spellings are
+# used for dependency detection without widening the legacy wrapper grammar.
+_UV_DEPENDENCY_OPTIONS = (*_UV_LONG_DEPENDENCY_OPTIONS, _UV_SHORT_DEPENDENCY_OPTION)
+_UV_GLOBAL_VALUES = (
+    "--cache-dir", "--color", "--allow-insecure-host", "--directory", "--project", "--config-file",
+)
+_UV_GLOBAL_BOOLS = (
+    "-n", "--no-cache", "--managed-python", "--no-managed-python", "--no-python-downloads",
+    "-q", "--quiet", "-v", "--verbose", "--system-certs", "--native-tls", "--offline",
+    "--no-progress", "--no-config", "-h", "--help", "-V", "--version",
+)
+_UV_RUN_EXTRA_VALUES = (
+    _UV_SHORT_DEPENDENCY_OPTION, "--no-editable-package", "--python-platform", "--upgrade-group",
+    "--prerelease-package", "--exclude-newer-package", "--no-sources-package",
+    "--config-settings-package",
+)
+_UV_RUN_EXTRA_BOOLS = ("--system-certs", "--require-build-hashes", "--no-require-build-hashes")
 
-    inner_argv starts at the inner command's head; consumed holds the
-    skipped wrapper tokens (prefix flags and their values) so callers can
-    keep them visible to token-level scans. Returns None when tokens do not
-    match a run-prefix or the inner head cannot be located (unknown flag,
-    missing inner command) — callers then keep the original tokens
-    (fail-open).
+
+def _uv_short_option(tok, values, booleans):
+    """Return a uv short cluster's final option and whether it has an attached value."""
+    if not tok.startswith("-") or tok.startswith("--") or len(tok) < 2:
+        return None
+    for i, letter in enumerate(tok[1:], 2):
+        name = "-" + letter
+        if name in values:
+            return name, i < len(tok)
+        if name not in booleans:
+            return None
+        if name in ("-h", "-V"):
+            return name, False
+    return name, False
+
+
+def run_prefix_details(tokens: list[str]):
+    """Return the split, its legacy compatibility, and uv dependency positions.
+
+    Positions are zero-based and survive an unknown option or missing inner
+    command. A split keeps the consumed wrapper words available to path scans.
     """
     if not tokens:
-        return None
+        return None, False, ()
     # head_key (basename) covers `/usr/bin/uv run ...` alongside bare `uv`.
-    spec = RUN_PREFIXES.get(head_key(tokens[0]))
+    head = head_key(tokens[0])
+    spec = RUN_PREFIXES.get(head)
     if spec is None:
-        return None
+        return None, False, ()
+    uv = head == "uv"
     idx = 1
-    if spec["verb"] is not None:
-        if len(tokens) < 2 or tokens[1] != spec["verb"]:
-            return None
-        idx = 2
     only_tool = spec.get("only_tool")
     value_flags = spec.get("value_flags", ())
     bool_flags = spec.get("bool_flags", ())
+    verb = spec["verb"]
+    before_verb = verb is not None and (len(tokens) < 2 or tokens[1] != verb)
+    if before_verb:
+        value_flags, bool_flags = _UV_GLOBAL_VALUES, _UV_GLOBAL_BOOLS
+    elif verb is not None:
+        idx = 2
+    legacy = not before_verb
+    positions = []
+    reports_only = False
     n = len(tokens)
     while idx < n:
         tok = tokens[idx]
-        if tok in value_flags:
-            idx += 2  # the flag and its separate value token
+        if before_verb and tok == verb:
+            before_verb = False
+            value_flags, bool_flags = spec["value_flags"], spec["bool_flags"]
+            idx += 1
             continue
-        if tok == "--":
+        if tok == "--" and not before_verb:
             # POSIX end-of-options (honored by uv and xcrun): the inner
             # command follows it verbatim. Without this, `uv run -- rm -rf ~`
             # bails as an "unknown flag" and the inner head stays hidden.
             idx += 1
-            if idx >= n:
-                return None
-            if only_tool is not None and tokens[idx] != only_tool:
-                return None
-            return tokens[idx:], tokens[:idx]
+            break
         if tok.startswith("-"):
-            name = tok.split("=", 1)[0]
-            if name in value_flags or name in bool_flags:
-                idx += 1  # --flag=value / boolean flag: single token
-                continue
-            return None  # unknown flag: bail, keep the original tokens
+            name, equal, _ = tok.partition("=")
+            takes_value = name in value_flags
+            if not takes_value and name not in bool_flags:
+                if not uv:
+                    return None, False, ()
+                extra_values = value_flags if before_verb else value_flags + _UV_RUN_EXTRA_VALUES
+                extra_bools = bool_flags if before_verb else bool_flags + _UV_RUN_EXTRA_BOOLS
+                if name not in extra_values and name not in extra_bools:
+                    short = _uv_short_option(tok, extra_values, extra_bools)
+                    if short is None:
+                        return None, False, () if reports_only else tuple(positions)
+                    name, equal = short
+                takes_value = name in extra_values
+                legacy = False
+            takes_next = takes_value and not equal
+            if uv:
+                if name in ("-h", "--help", "-V", "--version"):
+                    reports_only = True
+                if name in _UV_DEPENDENCY_OPTIONS and (not takes_next or idx + 1 < n):
+                    value = tokens[idx + 1] if takes_next else ""
+                    if value == "-" or not value.startswith("-"):
+                        positions.append(idx)
+            idx += 2 if takes_next else 1
+            continue
         # First positional token is the inner command's head.
-        if only_tool is not None and tok != only_tool:
-            return None
-        return tokens[idx:], tokens[:idx]
-    return None
+        break
+    if before_verb or (not legacy and reports_only):
+        return None, False, ()
+    dependencies = () if reports_only else tuple(positions)
+    if idx >= n or (only_tool is not None and tokens[idx] != only_tool):
+        return None, False, dependencies
+    return (tokens[idx:], tokens[:idx]), legacy, dependencies
+
+
+def run_prefix_split(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+    """Return (inner_argv, consumed) for the original run-prefix grammar."""
+    split, legacy, _ = run_prefix_details(tokens)
+    return split if legacy else None
 
 
 # Gradle task grammar (TK-55 F5): tasks are positional tokens, addressable

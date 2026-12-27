@@ -38,7 +38,7 @@ import re
 import shlex
 from collections import namedtuple
 
-from .common import _ENV_VALUE_OPTIONS, _WRAPPER_COMMANDS, _unwrap_tokens
+from .common import _WRAPPER_COMMANDS, _unwrap_tokens, _wrapper_operand_start
 
 __all__ = ["Unit", "Nested", "ParsedCommand", "parse_command", "extract_substitutions"]
 
@@ -105,28 +105,15 @@ _RE_QUOTY = re.compile("['\"`\\\\" + _NL_LIKE + "]")
 # quotes, backslash, `$` and backtick. \r \x0b \x0c \x85 U+2028 U+2029 are
 # word characters for the shell, so they are not excluded here.
 _RE_LIT_RUN = re.compile(r"[^ \t\n;&|()<>'\"\\$`]+")
-_RE_COND_RUN = re.compile(r"[^ \t\n;&|()<>'\"\\$`]+")
 _RE_DQ_RUN = re.compile(r'[^"\\$`]+')
 _RE_PARAM_RUN = re.compile(r"[^{}'\"\\$`]+")
 _RE_ARITH_RUN = re.compile(r"[^()'\"\\$`\n]+")
 _RE_ANSI_RUN = re.compile(r"[^'\\]+")
 _RE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _SUB_ARGUMENTS = re.compile(r"(?:[A-Za-z0-9_./:-]++[ \t]++)++")
-# Options of a wrapper that take the next word as their value (the value is
-# an operand, not the command word); env's are shared with common.
-_WRAPPER_VALUE_OPTIONS = {
-    "env": _ENV_VALUE_OPTIONS,
-    "timeout": {"-k", "-s", "--kill-after", "--signal"},
-    "nice": {"-n", "--adjustment"},
-    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"},
-    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
-    "xargs": {"-n", "-P", "-I", "-L", "-s", "-d", "-E", "-a", "-l"},
-    "parallel": {"-j", "-n", "-N", "-a"},
-}
 _RE_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 _RE_ARRAY_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _RE_FD_PREFIX = re.compile(r"[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}")
-_RE_DURATION = re.compile(r"^\d+[smhd]?$")
 _RE_EQ_CMD = re.compile(r"=[A-Za-z0-9_]")
 _RE_COPROC_NAME = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*[ \t]+(?=\{|\(|(?:if|while|until|for|case|select|\[\[)(?:[ \t\n;&|()<>]|$))"
@@ -137,7 +124,7 @@ _RE_HEX = {"x": re.compile(r"[0-9A-Fa-f]{1,2}"), "u": re.compile(r"[0-9A-Fa-f]{1
            "U": re.compile(r"[0-9A-Fa-f]{1,8}")}
 _RE_SIMPLE_BRACE = re.compile(r"([^{}]*)\{([^{},]*(?:,[^{},]*)+)\}([^{}]*)")
 _RE_SEQ = re.compile(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?")
-_REDIR_OPS = ("<<<", "<<-", "<<", "<>", "<&", "<", ">>", ">|", ">&", ">")
+_REDIR_OPS = ("<<<", "<<-", "<<", "<>", "<&", "<", ">>!", ">>|", ">!", ">>", ">|", ">&", ">")
 _ANSI_SIMPLE = {
     "n": "\n", "t": "\t", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
     "v": "\v", "r": "\r", "\\": "\\", "'": "'", '"': '"', "?": "?",
@@ -779,10 +766,9 @@ class _Parser:
         start = self.i
         self.ctx.steps += 1
         pieces = []
-        run_re = _RE_LIT_RUN if mode == "n" else _RE_COND_RUN
         while self.i < n:
             i = self.i
-            m = run_re.match(s, i)
+            m = _RE_LIT_RUN.match(s, i)
             if m:
                 pieces.append(_lit(m.group()))
                 self.i = m.end()
@@ -1157,12 +1143,6 @@ class _Parser:
         dialect variants (INV-11)."""
         words = [it[1] for it in cur if it[0] == "w"]
         pos = self.base + (cur[0][1].start if cur[0][0] == "w" else cur[0][3])
-        for it in cur:
-            if it[0] == "r" and it[1].endswith("<<<"):
-                tokens = [_value(w.pieces) for w in words]
-                rest = _unwrap_tokens(tokens)
-                if rest and rest[0].rsplit("/", 1)[-1] in _SHELLS:
-                    self._add_nested(_value(it[2].pieces), "herestring_shell", it[3])
         multiline = tuple(
             v for v in (_value(w.pieces) for w in words) if _RE_BODY_CHARS.search(v)
         )
@@ -1173,6 +1153,8 @@ class _Parser:
             Redirection(it[1], self.base + it[3], target.end, target)
             for it in cur if it[0] == "r" for target in (it[2].facts(self.base),)
         )
+        if any(redirection.operator.endswith("<<<") for redirection in redirections):
+            self._here_strings(word_facts, redirections)
         last_word = cur[-1][1] if cur[-1][0] == "w" else cur[-1][2]
         end = self.base + last_word.start + len(last_word.raw)
         records = [(text, pos, sep, dyn, multiline, None, end, word_facts, redirections)]
@@ -1198,6 +1180,16 @@ class _Parser:
                 seen.add(text)
                 records.append((text, pos, sep, dyn, multiline, True, end, (), redirections))
         return records
+
+    def _here_strings(self, words, redirections):
+        rest = _unwrap_tokens([word.value for word in words])
+        if not rest or rest[0].rsplit("/", 1)[-1] not in _SHELLS:
+            return
+        # Even a shell with a file or -c operand can route an inherited fd
+        # to another interpreter while executing that code.
+        for redir in redirections:
+            if redir.operator.endswith("<<<"):
+                self._add_nested(redir.target.value, "herestring_shell", redir.pos - self.base)
 
 
 def _assemble(cur, raws, reading):
@@ -1226,6 +1218,7 @@ def _dyn_head(words):
     from common._WRAPPER_COMMANDS or a wrapper option) holds an unquoted
     or double-quoted expansion (INV-09)."""
     i, n = 0, len(words)
+    values = None
     while i < n:
         pieces, raw = words[i]
         if _RE_ASSIGN.match(raw):
@@ -1234,23 +1227,12 @@ def _dyn_head(words):
         if _is_literal(pieces):
             base = _value(pieces).rsplit("/", 1)[-1]
             if base in _WRAPPER_COMMANDS:
-                value_opts = _WRAPPER_VALUE_OPTIONS.get(base, ())
-                duration = base == "timeout"  # its first positional operand
-                i += 1
-                while i < n:
-                    t = _value(words[i][0])
-                    if t.startswith("-"):
-                        if base == "command" and t in ("-v", "-V"):
-                            return False  # prints, runs nothing
-                        i += 2 if t in value_opts else 1
-                    elif "=" in t or t.isdigit() or _RE_DURATION.match(t):
-                        duration = False
-                        i += 1
-                    elif duration:
-                        duration = False
-                        i += 1
-                    else:
-                        break
+                if values is None:
+                    values = [_value(word_pieces) for word_pieces, _ in words]
+                start = _wrapper_operand_start(values, i, base)
+                if base == "command" and any(t in ("-v", "-V") for t in values[i + 1:start]):
+                    return False  # prints, runs nothing
+                i = start
                 continue
             return False
         return any(p[0] == "X" for p in pieces)
@@ -1474,7 +1456,7 @@ def parse_command(text):
         return None
 
 
-_SUBST_SYNTAX = re.compile(r"""[\\'"`$<>()]""")
+_SUBST_SYNTAX = re.compile(r"""[\\'"`$<>()#]""")
 
 
 def extract_substitutions(text, *, with_offsets=False):
@@ -1507,6 +1489,17 @@ def extract_substitutions(text, *, with_offsets=False):
                     i += 1
                     continue
             else:
+                if c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
+                    end = text.find("\n", i)
+                    end = n if end == -1 else end
+                    comment = text[i:end]
+                    # The legacy fallback also checks substitutions in
+                    # comments. Only ignore quoting on lines without any.
+                    if (i < 2 or text[i - 2] != "\\") and not any(
+                        marker in comment for marker in ("$(", "`", "<(", ">(")
+                    ):
+                        i = end
+                        continue
                 if c == "'":
                     end = text.find("'", i + 1)
                     if end < 0:
@@ -1516,6 +1509,14 @@ def extract_substitutions(text, *, with_offsets=False):
                 if c == '"':
                     stack.append(["dq", i, 0])
                     i += 1
+                    continue
+                if c == "$" and text.startswith("'", i + 1):
+                    end = i + 2
+                    while end < n and text[end] != "'":
+                        end += 2 if text[end] == "\\" else 1
+                    if end >= n:
+                        return None
+                    i = end + 1
                     continue
                 if c in "<>" and text.startswith("(", i + 1):
                     stack.append(["sub", i + 2, 0])

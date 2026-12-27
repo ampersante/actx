@@ -12,10 +12,10 @@ import re
 import shlex
 
 from .common import (
-    SecurityDecision, _strip_redirection, _unwrap_tokens, _RE_FORK_BOMB,
-    _WRAPPER_COMMANDS, _confirmed_asks, _record_ask,
+    ConfirmationFacts, SecurityDecision, _strip_redirection, _unwrap_tokens, _RE_FORK_BOMB,
+    _GateTokens, _WRAPPER_COMMANDS, _confirmed_asks, _record_ask,
 )
-from .t1_paths import _protected_home_entries
+from .t1_paths import _protected_home_entries, _PYTHON_BOOL_FLAGS
 
 
 _PERSISTENCE_FILES = {
@@ -317,6 +317,7 @@ def _denied_target(targets: list[str], words: list[tuple[str, bool]] | None) -> 
 # find (§2.3): the closed expression grammar, BSD find(1) and GNU findutils.
 _FIND_OPERATORS = frozenset({"!", "-not", "(", ")", "-a", "-and", "-o", "-or", ","})
 _FIND_LEADING_OPTIONS = frozenset({"-H", "-L", "-P", "-E", "-X", "-s", "-x", "-d"})
+_FIND_EXEC_FLAGS = ("-exec", "-execdir", "-ok", "-okdir")
 _FIND_ARITY0 = _FIND_LEADING_OPTIONS | frozenset({
     "-depth", "-empty", "-sparse", "-nouser", "-nogroup", "-mount", "-xdev",
     "-follow", "-noleaf", "-daystart", "-ignore_readdir_race",
@@ -349,7 +350,8 @@ _FIND_CLASS_RANK = {"N": 0, "K": 1, "D": 2, "C": 3, "T": 3}
 
 def _find_exec_clauses(tokens: list[str]) -> list[tuple[int, list[str]]] | None:
     """[(program index, clause argv)] when every token after the starting
-    points is inside the closed find grammar; None otherwise."""
+    points is inside the closed find grammar; None otherwise. An empty
+    list proves no exec or mutation in that grammar."""
     i, n = 1, len(tokens)
     while i < n and tokens[i] in _FIND_LEADING_OPTIONS:
         i += 1
@@ -392,7 +394,7 @@ def _find_exec_program_indices(tokens: list[str]) -> set:
         if tok in _FIND_ARITY1 or _RE_FIND_NEWERXY.fullmatch(tok):
             i += 2
             continue
-        if tok in ("-exec", "-execdir", "-ok", "-okdir"):
+        if tok in _FIND_EXEC_FLAGS:
             if i + 1 < n:
                 out.add(i + 1)
             j = i + 1
@@ -464,7 +466,7 @@ def _find_today(tokens: list[str]) -> SecurityDecision | None:
 
 
 def _check_find_targets(
-    tokens: list[str], words: list[str] | None, globs: tuple[bool, ...] = ()
+    tokens: list[str], words: list[str] | None, globs: tuple[bool, ...] = (), *, literal_argv=None,
 ) -> SecurityDecision | None:
     """§2.3 over the shell words of a command inside the engine's closed
     grammar (`words`; None: today's verdict on today's tokens): the worst
@@ -474,9 +476,15 @@ def _check_find_targets(
     only for an expression inside the find grammar whose every exec program
     is read-only for that class; anything else gets today's verdict.
     `globs[i]`: words[i] ends in an unquoted `*` component."""
+    clauses = None if words is None else _find_exec_clauses(words)
+    if literal_argv and literal_argv[0] in ("find", "/usr/bin/find"):
+        literal_words = list(literal_argv)
+        effects = clauses if literal_words == words else _find_exec_clauses(literal_words)
+        if effects == []:
+            # The apparent action is a value of a primary such as -name.
+            return None
     if words is None:
         return _find_today(tokens)
-    clauses = _find_exec_clauses(words)
     skip = _find_exec_program_indices(words)
     worst, worst_tok = "N", None
     for idx in range(1, len(words)):
@@ -516,6 +524,20 @@ def _operand_indices(words: list[str]) -> list[int]:
 def _find_read_only(args: list[str], allowed: frozenset) -> bool:
     name = _find_program(args[0])
     return name in allowed and (name != "tail" or _tail_read_only(args[1:]))
+
+
+_RE_DISKUTIL_DISK = re.compile(r"(?:/dev/r?)?disk[0-9]+(?:s[0-9]+)*")
+
+
+def _diskutil_list(argv):
+    """The documented list verb with optional format and disk filters."""
+    if not argv or argv[0] not in ("diskutil", "/usr/sbin/diskutil") or argv[1:2] != ("list",):
+        return False
+    i = 2
+    for options in (("-plist",), ("internal", "external"), ("physical", "virtual")):
+        if i < len(argv) and argv[i] in options:
+            i += 1
+    return i == len(argv) or (i == len(argv) - 1 and _RE_DISKUTIL_DISK.fullmatch(argv[i]) is not None)
 
 
 def _check_destructive_and_persistence(
@@ -583,8 +605,9 @@ def _check_destructive_and_persistence(
 
     # find / -delete or find / -exec rm
     if head == "find":
-        if any(tok in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for tok in tokens[1:]):
-            find_dec = _check_find_targets(tokens, words, globs or ())
+        if any(tok == "-delete" or tok in _FIND_EXEC_FLAGS for tok in tokens[1:]):
+            argv = raw_tokens.literal_argv() if isinstance(raw_tokens, _GateTokens) else None
+            find_dec = _check_find_targets(tokens, words, globs or (), literal_argv=argv)
             if find_dec:
                 return find_dec
 
@@ -621,7 +644,10 @@ def _check_destructive_and_persistence(
     if (
         head.startswith("mkfs")
         or head.startswith("mke2fs")
-        or head in ("mkswap", "fdisk", "gdisk", "parted", "sfdisk", "wipefs", "shred", "diskutil", "newfs_apfs")
+        or head in ("mkswap", "fdisk", "gdisk", "parted", "sfdisk", "wipefs", "shred", "newfs_apfs")
+        or (head == "diskutil" and not _diskutil_list(
+            raw_tokens.literal_argv() if isinstance(raw_tokens, _GateTokens) else None
+        ))
     ):
         return SecurityDecision(
             decision="deny",
@@ -672,7 +698,6 @@ def _check_destructive_and_persistence(
 # (TK-57 S6, REQ-06)
 # ----------------------------------------------------------------------
 
-_FIND_EXEC_FLAGS = ("-exec", "-execdir", "-ok", "-okdir")
 _FIND_EXEC_INTERPRETERS = frozenset({
     "sh", "bash", "zsh", "dash", "ksh", "perl", "ruby", "node", "nodejs", "php",
 })
@@ -754,13 +779,6 @@ _INTERPRETER_BOOL_FLAGS = {
     }),
 }
 _INTERPRETER_BOOL_FLAGS["nodejs"] = _INTERPRETER_BOOL_FLAGS["node"]
-_PYTHON_BOOL_FLAGS = frozenset({
-    "-b", "-B", "-d", "-E", "-h", "-i", "-I", "-O", "-OO", "-P", "-q", "-s",
-    "-S", "-t", "-u", "-v", "-V", "-x", "--help", "--help-env",
-    "--help-xoptions", "--help-all",
-})
-
-
 def _interpreter_value_flags(head: str) -> frozenset:
     if head.startswith("python"):
         return _PYTHON_VALUE_FLAGS
@@ -916,7 +934,8 @@ def _check_find_exec_subcommands(raw_tokens: list[str]) -> SecurityDecision | No
                     reason="find executes an unknown discovered file directly ('{}' as the executed program)",
                     category="T4_DESTRUCTIVE_MUTATION",
                 )
-                _record_ask(asks, decision, ("find argument", i + 1))
+                _record_ask(asks, decision, ("find argument", i + 1), rule="find discovered program",
+                            facts=ConfirmationFacts("F26"))
 
             sub_tokens = [t.replace("{}", "actx_find_arg") for t in args]
             # Back-edge (TK-59 STEP-R2): local import avoids a t4_destructive

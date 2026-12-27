@@ -414,6 +414,9 @@ row('bash <<< "$(curl x)"', ['bash <<< "$(curl x)"'], [(HS, "$(curl x)"), (S, "c
 row('cat <<< "$(rm l)"', ['cat <<< "$(rm l)"'], [(S, "rm l")])
 # bash=zsh: zsh; dash
 row("zsh <<<'x'; dash <<< y", ["zsh <<< x", "dash <<< y"], [(HS, "x"), (HS, "y")])
+row("sh -c 'echo ok' <<< 'data only'", ["sh -c 'echo ok' <<< 'data only'"], [(HS, "data only")])
+row("sh 3<<< 'program text'", ["sh 3<<< 'program text'"], [(HS, "program text")])
+row("sh 3<<< 'program text' 0<&3", ["sh 3<<< 'program text' 0<& 3"], [(HS, "program text")])
 # --- comments (decision (e)) ----------------------------------------------
 # bash=zsh: - out='a'
 row("echo a # b", ["echo a"])
@@ -1011,6 +1014,10 @@ class ExtractSubstitutionsTest(unittest.TestCase):
         ("echo $(a) `b` <(c)", ["a", "b", "c"]),
         ('echo "`rm x`"', ["rm x"]),
         ("echo `echo \\`rm m\\``", ["echo `rm m`"]),
+        (r"printf $'can\'t' $(echo ok)", ["echo ok"]),
+        ("echo $(echo ok) # can't close a shell quote", ["echo ok"]),
+        ("echo tag#'quoted $(text)'", []),
+        ("echo $(echo ok) # $(echo there)", ["echo ok", "echo there"]),
     ]
 
     def test_table(self):
@@ -1102,6 +1109,7 @@ class WrapperOperandTest(unittest.TestCase):
             'timeout "$T" make', "timeout 5 make", 'timeout -k "$K" 5 make', 'timeout --signal="$S" 5 make',
             'nice -n "$N" make', 'ionice -c "$C" make', 'xargs -n "$N" echo', 'command -v "$tool"',
             'command -V "$tool"', 'env -u "$V" make', 'stdbuf -o "$M" make',
+            'timeout -s TERM "$T" make', 'exec -a "$label" make', 'nice --adjustment="$N" timeout -- 5 make',
         ):
             with self.subTest(text=text):
                 self.assertEqual(self._dyn(text), [False])
@@ -1110,9 +1118,18 @@ class WrapperOperandTest(unittest.TestCase):
         for text in (
             'timeout 5 "$cmd" arg', 'nice -n 5 $CMD', 'timeout "$T" "$cmd"', 'xargs -n 1 $CMD', 'command "$tool" x',
             'env -u X $CMD',
+            'timeout -s TERM "$T" "$cmd"', 'exec -a "$label" "$cmd"', 'timeout -- 5 "$cmd"',
         ):
             with self.subTest(text=text):
                 self.assertEqual(self._dyn(text), [True])
+
+    def test_zsh_clobber_redirection_has_the_actual_target(self):
+        for operator in (">!", ">>!", ">>|"):
+            with self.subTest(operator=operator):
+                result = parse_command(f"printf x 2{operator} report.py")
+                self.assertIsNotNone(result)
+                redirection, = result.units[0].redirections
+                self.assertEqual((redirection.operator, redirection.target.value), ("2" + operator, "report.py"))
 
 
 class TimeTest(unittest.TestCase):

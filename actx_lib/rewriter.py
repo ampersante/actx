@@ -292,7 +292,7 @@ def _match_flag(tok, eff):
     return None
 
 
-def _match_level(level, tokens, ancestor_eff, trail=None):
+def _match_level(level, tokens, ancestor_eff, trail=None, evidence=None):
     """True when `tokens` (everything after the head, or after the last
     matched verb token) fully satisfies `level`'s grammar. `ancestor_eff`
     is the accumulated (bool, value, optional, cluster, numeric) admission
@@ -300,9 +300,13 @@ def _match_level(level, tokens, ancestor_eff, trail=None):
 
     `trail` (optional list, TK-61): every level entered through a verb is
     appended in walk order, so its last element is the deepest matched
-    node - also when the tokens are rejected further on (output_class)."""
+    node - also when the tokens are rejected further on (output_class).
+    `evidence` collects verb, option and operand ownership for hook policy.
+    Its contents are usable only after this walk succeeds."""
     if trail is not None:
         trail.append(level)
+    if evidence is not None:
+        matched_verbs, matched_options, matched_operands = evidence
     require_any_of = level["require_any_of"]
     if require_any_of and require_any_of.isdisjoint(tokens):
         # Checked against the WHOLE tail (including anything past a `--`
@@ -336,11 +340,15 @@ def _match_level(level, tokens, ancestor_eff, trail=None):
             return _match_after_dashdash(level, tokens[i + 1:])
         if not verb_matched and verbs and tok in verbs:
             verb_matched = True
+            if evidence is not None:
+                matched_verbs.append(tok)
             return _match_level(verbs[tok], tokens[i + 1:],
-                                 _child_ancestor_eff(level, ancestor_eff), trail)
+                                 _child_ancestor_eff(level, ancestor_eff), trail, evidence)
         if tok.startswith("-") and tok != "-":
             consumed = _match_flag(tok, eff)
             if consumed is not None:
+                if evidence is not None:
+                    matched_options.append((len(matched_verbs), tok, tok, None))
                 i += consumed
                 continue
             next_tok = tokens[i + 1] if i + 1 < n else None
@@ -352,8 +360,12 @@ def _match_level(level, tokens, ancestor_eff, trail=None):
                     break
             if matched is None:
                 matched = _match_cluster_with_trailing_value(tok, next_tok, eff)
+                flag = tok
             if matched is None:
                 return False
+            if evidence is not None:
+                value = next_tok if matched == 2 else None
+                matched_options.append((len(matched_verbs), flag, tok, value))
             i += matched
             continue
         # positional (or, for hook-bearing levels, a semantically
@@ -366,6 +378,8 @@ def _match_level(level, tokens, ancestor_eff, trail=None):
             return False
         if isinstance(cap, tuple) and positionals >= cap[1]:
             return False
+        if evidence is not None:
+            matched_operands.append(tok)
         positionals += 1
         i += 1
     if verbs and level["require_verb"] and not verb_matched:
@@ -390,8 +404,8 @@ def _match_after_dashdash(level, rest):
     return False
 
 
-def _match_head(head_spec, argv):
-    return _match_level(head_spec, argv, None)
+def _match_head(head_spec, argv, evidence=None):
+    return _match_level(head_spec, argv, None, evidence=evidence)
 
 
 def _sql_head_ok(head, argv):
@@ -404,7 +418,7 @@ def _sql_head_ok(head, argv):
     return _hook_sql_payload_ok(head, argv)
 
 
-def rewrite(command):
+def _rewrite(command, *, for_hook=False):
     if not command:
         return None
     if command.startswith("actx "):
@@ -428,10 +442,8 @@ def rewrite(command):
     if not tokens:
         return None
 
-    argv = tokens[1:]
-
     # Run-prefixes (`uv run <inner>`, `xcrun simctl <inner>`, REQ-07): the
-    # wrapper's OWN flags are validated by cli_families.run_prefix_split
+    # wrapper's OWN flags are validated by cli_families.run_prefix_details
     # (shared with the security gate, not duplicated here); the INNER
     # command is then validated against ITS OWN head-spec - a head without
     # a confirmed spec never rewrites, closing "uv run <anything>". The
@@ -441,36 +453,43 @@ def rewrite(command):
     if cli_families.head_key(tokens[0]) in cli_families.RUN_PREFIXES:
         if tokens[0] not in cli_families.RUN_PREFIXES:
             return None
-        inner = cli_families.run_prefix_split(tokens)
-        if inner is None:
+        inner, legacy, uv_dependencies = cli_families.run_prefix_details(tokens)
+        if not legacy or uv_dependencies:
             return None
-        inner_argv, _consumed = inner
-        inner_head = inner_argv[0]
-        inner_spec = rewrite_spec.HEAD_SPECS.get(inner_head)
-        if inner_spec is None:
-            return None
-        if inner_head in _SQL_HEADS:
-            if not _sql_head_ok(inner_head, inner_argv[1:]):
-                return None
-        elif not _match_head(inner_spec, inner_argv[1:]):
-            return None
-        return "actx " + command
+        tokens, _consumed = inner
+    elif tokens[0] in rewrite_spec.INNER_ONLY_HEADS:
+        return None  # TK-61: bare `simctl` is no program on PATH
 
     # Dispatch keyed by the literal head token (no basename normalization),
     # matching the exact-string dispatch table this replaces.
-    if tokens[0] in _SQL_HEADS:
-        if not _sql_head_ok(tokens[0], argv):
+    head, argv = tokens[0], tokens[1:]
+    if head in _SQL_HEADS:
+        if not _sql_head_ok(head, argv):
             return None
         return "actx " + command
 
-    if tokens[0] in rewrite_spec.INNER_ONLY_HEADS:
-        return None  # TK-61: bare `simctl` is no program on PATH
-    head_spec = rewrite_spec.HEAD_SPECS.get(tokens[0])
+    head_spec = rewrite_spec.HEAD_SPECS.get(head)
     if head_spec is None:
         return None
-    if not _match_head(head_spec, argv):
+    evidence = ([], [], []) if for_hook and head in {"docker", "kubectl"} else None
+    if not _match_head(head_spec, argv, evidence):
         return None
+    if evidence is not None:
+        from actx_lib import hang_policy
+
+        if hang_policy.matched_stream_reason(head, *evidence) == "stream":
+            return None
     return "actx " + command
+
+
+def rewrite(command):
+    """Apply the literal rewrite grammar used by the explicit rewrite CLI."""
+    return _rewrite(command)
+
+
+def rewrite_for_hook(command):
+    """Defer proven ordinary streams to the client after the hook's gate."""
+    return _rewrite(command, for_hook=True)
 
 
 # ---------------------------------------------------------------------

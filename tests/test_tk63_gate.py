@@ -24,6 +24,184 @@ def _verdict(command):
     return decision.decision, decision.category
 
 
+class ParsedOperationRolesTests(unittest.TestCase):
+    def test_option_values_and_modes_do_not_request_a_mutation(self):
+        for command in (
+            "pip install --help", "pip3 install -h",
+            "cargo install --list", "yarn why dlx",
+            "git -c pager.log=false log -1",
+            "docker logs -f rm", "docker logs --tail=5 -- rm",
+            "kubectl -n delete get pods", "kubectl --namespace=delete get pods",
+            "xcodebuild -scheme clean -showBuildSettings",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command), ("allow", None))
+
+    def test_role_exemptions_do_not_trust_paths_or_module_resolution(self):
+        for command in (
+            "./docker logs rm", "./kubectl -n delete get pods",
+            "./xcodebuild -scheme clean -showBuildSettings", "./pip install --help",
+            "./yarn why dlx", "python3 -m pip install --help",
+            "tools/pip3 install -h", "./env -i docker logs rm",
+            "PATH=tools docker logs rm", "true && tools/gradlew :app:assembleRelease",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command)[0], "ask")
+        for command in (
+            "./jq -n --arg mode env '$mode'", "./awk -v label=ENVIRON 'BEGIN { print label }'",
+            "./curl --version --write-out 'literal $(marker)'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command)[0], "deny")
+
+    def test_only_neutral_predecessors_preserve_executable_resolution(self):
+        for command in (
+            "docker logs rm", "kubectl -n delete get pods", "xcodebuild -scheme clean -showBuildSettings",
+            "pip install --help", "yarn why dlx",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict("printf 'ok!' && " + command)[0], "allow")
+                for prefix in ("PATH=tools; ", "export PATH=tools; ", "cd tools && ", "source setup.sh; true; "):
+                    self.assertNotEqual(_verdict(prefix + command)[0], "allow", prefix)
+
+    def test_a_real_effect_survives_a_harmless_looking_operand(self):
+        for command in (
+            "pip install -- --help", "pip install -r --help sample",
+            "pip install --log output.log --help",
+            "cargo install -- --list", "cargo install --root=--list sample",
+            "yarn dlx sample", "yarn --cwd project dlx sample",
+            "git -c pager.log=less log", "git -c pager.log=false -c pager.log=less log",
+            "git clean -n --no-dry-run -fx -- build/",
+            "docker rm sample", "kubectl -n delete delete pod sample",
+            "xcodebuild -scheme clean clean -showBuildSettings",
+            "pip install --help && pip install sample",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(_verdict(command)[0], "allow")
+
+    def test_read_only_operands_and_previews(self):
+        for command in (
+            "find /private/tmp/actx-role-sample -name '-delete' -print",
+            "find /private/tmp/actx-role-sample -iname '-delete' -print",
+            "diskutil list", "diskutil list external",
+            "diskutil list -plist external physical disk2s1",
+            "rg -n TODO _tmp_sample.py", "cat _tmp_sample.py", "git diff -- _tmp_sample.py",
+            "sed -n '1,5p' -- -input.txt", "sed -n -e '1,5p' -- -input.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command), ("allow", None))
+
+    def test_destructive_and_script_effects_still_block(self):
+        for command in (
+            "find /private/tmp/actx-role-sample -name '-delete' -delete",
+            "find /private/tmp/actx-role-sample -unknown -name '-delete' -print",
+            "diskutil list --unexpected", "diskutil list; diskutil eraseDisk APFS Demo disk2",
+            "python3 _tmp_sample.py", "bash _tmp_sample.sh",
+            "rg --pre _tmp_sample.py TODO input.txt", "git diff --ext-diff -- _tmp_sample.py",
+            "git diff --output _tmp_sample.py", "cat _tmp_sample.py > src/copy.py",
+            "cat _tmp_sample.py; python3 _tmp_sample.py",
+            "sed -n '-input.txt'", "sed -ni.bak '1p' -- -input.txt",
+            "sed -n 'w output.py' -- -input.txt", "sed -e -- -input.txt",
+            "sed -n '1p' -- -input.txt > src/output.py",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command)[0], "deny")
+
+    def test_only_real_pipelines_send_data_to_interpreters(self):
+        for command in (
+            "printf demo || sh -c 'printf demo'", "printf demo || sh",
+            "printf '%s\\n' 'demo | sh example.sh' | wc -l",
+            "echo 'source | bash script' | cat",
+        ):
+            self.assertEqual(_verdict(command), ("allow", None), command)
+        for command in (
+            "printf demo | sh", "printf demo |& sh", "echo demo | env bash",
+            "echo 'data | sh' | sh", "printf demo || echo demo | bash",
+            "echo hello | tee output | sh", "printf demo || sh -c 'rm -rf /'",
+        ):
+            self.assertEqual(_verdict(command)[0], "deny", command)
+
+    def test_wrapper_arguments_are_not_the_effective_command(self):
+        for prefix in (
+            'timeout -s TERM 5', 'timeout --signal=TERM 5', 'timeout --sig TERM 5', 'timeout -k 2 -- 5',
+            'timeout -s TERM "$T"', 'nice -n "$N" timeout -s TERM 5',
+            '</dev/null nice -n 5 timeout -s TERM 5', 'exec -a display', 'exec -la display',
+        ):
+            with self.subTest(prefix=prefix):
+                for operation in ("git push --force origin topic", "sh -c 'git push --force origin topic'"):
+                    self.assertEqual(_verdict(prefix + " " + operation), ("ask", "T6_HIGH_RISK_GIT"))
+                self.assertEqual(_verdict(prefix + " echo git push --force origin topic"), ("allow", None))
+        self.assertEqual(_verdict('exec -a display c""hmod -R 777 /'), ("deny", "T4_DESTRUCTIVE_MUTATION"))
+
+    def test_shell_runner_command_and_data_operands(self):
+        body = "git push --force origin topic"
+        for command in (
+            f"watch -n 1 '{body}'", f"watch --exec -- {body}", f"ssh -p 22 example.invalid '{body}'",
+            f"ssh example.invalid {body}", f"sh -c $'{body}'", f"sh -c '{body}'",
+            f"unknownwrap sh <<< '{body}'", f"sh 3<<< '{body}' 0<&3", f"sh -c 'bash' <<< '{body}'",
+            f"sh <<'E'\n{body}\nE", f"cat <<'E' > demo.txt\n{body}\nE\nsh demo.txt",
+            'tool=git; "$tool" push --force origin topic',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command), ("ask", "T6_HIGH_RISK_GIT"))
+        for command in (
+            "sh -c $'echo ok'", r"echo $'sh\ngit push --force origin topic'",
+            f"echo sh <<< '{body}'", f"ssh -s example.invalid '{body}'",
+            f"ssh example.invalid echo '{body}'", 'tool=echo; "$tool" push --force origin topic',
+            "ssh example.invalid 'printf \"%s\" \"cat a | sh\"'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_verdict(command), ("allow", None))
+        self.assertEqual(_verdict('sh -c "$SCRIPT_DIR/run.sh"'), ("ask", "T3_OBFUSCATION_EVAL"))
+        self.assertEqual(
+            _verdict("ssh example.invalid 'cat \"a b\" | sh'"), ("deny", "T3_OBFUSCATION_EVAL"),
+        )
+
+    def test_identical_bodies_keep_separate_source_occurrences(self):
+        segment = "sh -c 'git push --force origin topic'"
+        result = security_gate.evaluate_security(f"{segment}; true; {segment}")
+        self.assertEqual((result.decision, result.category), ("ask", "T6_HIGH_RISK_GIT"))
+        self.assertEqual(len(result.confirmations), 2)
+        self.assertEqual(
+            [item.operation[0] for item in result.confirmations],
+            [("character", 1), ("character", len(segment) + len("; true; ") + 1)],
+        )
+
+    def test_find_confirmation_uses_one_coordinate_per_source_occurrence(self):
+        segment = 'find . -exec docker volume rm x {} ;"; " echo done'
+        self.assertEqual(_verdict(segment), ("ask", "T6_HIGH_RISK_DOCKER"))
+        single = security_gate.evaluate_security(segment)
+        self.assertEqual(len(single.confirmations), 1)
+        repeated = security_gate.evaluate_security(f"{segment}\n{segment}")
+        self.assertEqual(
+            [item.operation[0] for item in repeated.confirmations],
+            [("character", 1), ("character", len(segment) + 2)],
+        )
+
+    def test_argument_roles_do_not_change_neighboring_operations(self):
+        cmd = 'python3 -I -c "\nsu = 1\nprint(su)\n"'
+        self.assertEqual(_verdict(cmd), ("allow", None))
+        self.assertEqual(_verdict(cmd + "; sudo id"), ("deny", "T4_DESTRUCTIVE_MUTATION"))
+        message = 'git commit -m "$(cat <<\'E\'\nshadow\nE\n)"'
+        self.assertEqual(_verdict(message), ("allow", None))
+        self.assertEqual(_verdict(message + "; cat /etc/shadow"), ("deny", "T1_CREDENTIAL_ACCESS"))
+        self.assertEqual(_verdict("cat <<'E'\ngit push --force origin topic\nE"), ("ask", "T6_HIGH_RISK_GIT"))
+
+    def test_zsh_clobber_keeps_source_protection(self):
+        for operator in (">!", ">>!", ">>|"):
+            with self.subTest(operator=operator):
+                self.assertEqual(_verdict(f"printf value {operator} report.py"), ("deny", "T7_ACTION_SPACE"))
+                self.assertEqual(_verdict(f"printf value {operator} report.txt"), ("allow", None))
+
+    def test_budget_is_shared_across_shell_body_recursion(self):
+        from actx_lib.security_gate import engine
+
+        with mock.patch.object(engine, "_MAX_NESTED_DEPTH", 1):
+            result = security_gate.evaluate_security('sh -c "sh -c \'echo ready\'"')
+        self.assertEqual((result.decision, result.category), ("ask", "T6_GATE_ERROR"))
+        self.assertEqual(len(result.confirmations), 1)
+
+
 class _FixtureHome(unittest.TestCase):
     def setUp(self):
         self.enterContext(fixture_profile(FIXTURE_HOME))
@@ -268,13 +446,15 @@ class ClosedGrammarAskTests(_FixtureHome):
         for command in (
             "git clean -n -x", "git clean -ndx", "git clean -nq -X",
             "git clean --dry-run -x",
+            "git clean -n -x -- foo", "git clean -n -x foo",
+            "git clean -ndx -- build/",
         ):
             self.assertNoDecision(command)
         for command in (
             "git clean -fdx", "git clean -fdxe -n", "git clean -fxe -n",
             "git clean -fdx -e -n", "git clean -fdx -- -n",
             "git clean -n --no-dry-run -fx", "git clean -xen", "git clean -ni -x",
-            "git clean --dry -x", "git clean -n -x -- foo", "git clean -n -x foo",
+            "git clean --dry -x",
         ):
             self.assertAsk(command)
         self.assertNoDecision("git clean -f")
@@ -379,6 +559,8 @@ class SingleCommandGrammarTests(_FixtureHome):
 
     def test_context_proofs_are_separate_for_each_occurrence(self):
         operation = "rm -rf /private/tmp/actx-demo-state/apricot"
+        self.assertEqual(_verdict("printf 'done!' && " + operation), ("allow", None))
+        self.assertEqual(_verdict("printf 'done!' && rm -rf /tmp")[0], "deny")
         self.assertEqual(_verdict("printf '%s' marker; " + operation), ("allow", None))
         for command in (
             f"{operation}; source ./context; {operation}",
@@ -421,13 +603,22 @@ class SingleCommandGrammarTests(_FixtureHome):
         self.assertEqual(_verdict(text), ("allow", None))
         self.assertT4Deny(text + "x")
 
+    def test_neutral_neighbors_preserve_local_build_and_preview_only(self):
+        for action in ("./gradlew :app:assembleRelease", "git clean -ndx -- build/"):
+            for other in ("true", "printf 'done!'"):
+                self.assertEqual(_verdict(other + " && " + action), ("allow", None))
+                self.assertEqual(_verdict(action + "; " + other), ("allow", None))
+            for prefix in ("cd elsewhere; ", "export MODE=x; ", "echo x | ", "echo x > output; "):
+                self.assertNotEqual(_verdict(prefix + action)[0], "allow")
+        for action in ("./gradlew publish", "git clean -fdx", "make -C release test",
+                       "./gradlew :app:testReleaseUnitTest"):
+            self.assertEqual(_verdict("true && " + action)[0], "ask")
+
     def test_each_rule_violation_keeps_todays_ask(self):
         for command in (
             "git -c core.pager=cat log && true",
             'git -c core.pager=c"at" log',          # intra-word quote
-            "git clean -n -x; true",
             "X=1 git clean -n -x",
-            "./gradlew assembleRelease && true",
             "cargo publish --dry-run && true",
             "pg_restore -l dump.bin && true",
         ):

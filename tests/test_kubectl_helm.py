@@ -152,7 +152,7 @@ class FamilyRecordTests(unittest.TestCase):
              ("debug",), ("cp",), ("label",), ("annotate",), ("set",),
              ("create",), ("replace",), ("drain",)),
         )
-        self.assertEqual(spec["stream_specs"], ())
+        self.assertEqual(spec["stream_specs"], {})
 
     def test_helm_record(self):
         spec = cli_families.FAMILIES["helm"]
@@ -169,7 +169,7 @@ class FamilyRecordTests(unittest.TestCase):
             spec["ask_specs"],
             (("uninstall",), ("rollback",), ("install",), ("upgrade",)),
         )
-        self.assertEqual(spec["stream_specs"], (("get", "values"),))
+        self.assertEqual(spec["stream_specs"], {("get", "values"): "protected"})
 
     def test_manual_kubectl_predicate_is_gone(self):
         # N-F9: a leftover manual _DISPATCH entry (args[1]-only matching)
@@ -533,6 +533,29 @@ class KubectlHelmShimE2ETests(_ShimTestCase):
             ["kubectl", "events", "--watch"], "kubectl events --watch"
         )
 
+    def test_tk85_explicit_cli_refuses_before_start_even_in_raw_mode(self):
+        mark_start = (
+            "import os\n"
+            "open(os.environ['ACTX_MARKER'], 'w').write('started')\n"
+        )
+        for head in ("docker", "kubectl", "uv"):
+            self.install_shim(head, mark_start)
+        for args in (
+            ["docker", "logs", "-f", "box"],
+            ["docker", "compose", "-f", "stack.yml", "logs", "-f", "web"],
+            ["kubectl", "get", "configmaps/probe", "-w"],
+            ["uv", "run", "--", "kubectl", "logs", "-f", "pod/web"],
+        ):
+            for modes in ([], ["--raw"], ["run"], ["--raw", "run"]):
+                with self.subTest(args=args, modes=modes):
+                    result = self.run_actx(modes + args, timeout=10)
+                    self.assertEqual((result.returncode, result.stdout), (125, ""))
+                    self.assertIn("streaming/interactive command refused", result.stderr)
+                    self.assertFalse(os.path.exists(self.marker))
+        result = self.run_actx(["docker", "logs", "box"], timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.path.exists(self.marker))
+
     def test_logs_f_refused_fast(self):
         self._install_sleeping_shim("kubectl")
         self._assert_refused_125(
@@ -570,6 +593,13 @@ class KubectlHelmShimE2ETests(_ShimTestCase):
             "print(%r)\n" % KUBECTL_SECRET_LINE,
         )
         for args in (["kubectl", "get", "secret", "db-creds"],
+                     ["kubectl", "get", "secrets", "logs", "-w"],
+                     ["kubectl", "get", "configmaps", "logs"],
+                     ["kubectl", "get", "configmaps,services"],
+                     ["kubectl", "get", "pod/a", "secret/logs"],
+                     ["kubectl", "get", "-o", "json", "secrets/logs"],
+                     ["kubectl", "describe", "ConfigMap.v1/probe"],
+                     ["run", "kubectl", "--namespace", "logs", "get", "secret/db"],
                      ["run", "kubectl", "get", "secret", "db-creds"],
                      ["kubectl", "-n", "prod", "get", "secret", "db-creds"]):
             with self.subTest(args=args):

@@ -2,13 +2,38 @@ import os
 import subprocess
 import unittest
 
-from actx_lib.rewriter import rewrite
+from actx_lib.rewriter import rewrite, rewrite_for_hook
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTX = os.path.join(ROOT, "actx")
 
 
 class RewriteUnitTests(unittest.TestCase):
+    def test_tk85_explicit_rewrite_keeps_the_existing_literal_grammar(self):
+        for command in (
+            "  docker logs -f  'box'  ",
+            "uv run -- docker compose logs --follow web",
+            "kubectl -nns get pods -w",
+            "kubectl logs -f pod/web",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(rewrite(command), "actx " + command)
+                self.assertIsNone(rewrite_for_hook(command))
+
+    def test_tk85_retains_uncertain_attached_and_bounded_forms(self):
+        for command in (
+            "kubectl logs -fnot-a-boolean pod/web",
+            "kubectl logs -f pod/web -f=false",
+            "kubectl get pods -w --request-timeout=2s",
+            "kubectl get pods -w --subresource status",
+            "kubectl get pods/box probe -w",
+            "docker logs -f box --until 5s",
+            "docker -f logs box",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(rewrite(command), "actx " + command)
+                self.assertEqual(rewrite_for_hook(command), "actx " + command)
+
     def test_git_status_rewritten(self):
         self.assertEqual(rewrite("git status"), "actx git status")
 
@@ -205,6 +230,35 @@ class RewriteUnitTests(unittest.TestCase):
     def test_uv_run_rewritten(self):
         self.assertEqual(rewrite("uv run pytest"), "actx uv run pytest")
 
+    def test_tk90_explicit_run_dependencies_defer_to_the_client(self):
+        for command in (
+            "uv run --with requests pytest",
+            "uv run --with=requests pytest",
+            "uv run --with-editable ./demo pytest",
+            "uv run --with-requirements=fixture.txt -- pytest",
+            "uv run -qwrequests pytest",
+            "uv --offline run -w requests pytest",
+            "uv run --with= pytest",
+            "uv run --locked --with=requests pytest",
+            "uv --offline run pytest",
+            "uv run --system-certs pytest",
+            "uv run -p3.14 pytest",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(rewrite(command))
+                self.assertIsNone(rewrite_for_hook(command))
+
+    def test_tk90_dependency_words_in_other_roles_keep_existing_rewrite(self):
+        for command in (
+            "uv run pytest --rootdir=--with",
+            "uv run --env-file=--with pytest",
+            "uv run -- pytest --rootdir=--with",
+            "uv run --upgrade-package=requests pytest",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(rewrite(command), "actx " + command)
+                self.assertEqual(rewrite_for_hook(command), "actx " + command)
+
     def test_aws_rejected(self):
         self.assertIsNone(rewrite("aws s3 ls"))
 
@@ -387,7 +441,6 @@ class RewriteUnitTests(unittest.TestCase):
             "swiftlint lint .",                  # plain RO lint
             "swiftformat --lint .",              # --output inert in lint
             "uv run pytest",
-            "uv run --with requests pytest",
         ):
             with self.subTest(command=command):
                 self.assertEqual(rewrite(command), "actx " + command)

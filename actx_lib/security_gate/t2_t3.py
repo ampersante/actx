@@ -8,7 +8,17 @@ import os
 import re
 import shlex
 
-from .common import SecurityDecision, _strip_redirection, _unwrap_tokens, _RE_EXFIL_VARS, _RE_PIPE_TO_SHELL
+from .common import (
+    SecurityDecision,
+    _CURL_AT_FILE,
+    _CURL_AUTH_SWITCHES,
+    _CURL_SHORT_VALUES,
+    _RE_EXFIL_VARS,
+    _RE_PIPE_TO_SHELL,
+    _curl_operands,
+    _strip_redirection,
+    _unwrap_tokens,
+)
 from .t1_paths import _is_sensitive_path
 
 
@@ -66,52 +76,6 @@ def _inline_socket_search(command: str) -> bool:
     return _RE_INLINE_SOCKET_TARGET.search(command, flag.end()) is not None
 
 
-# Curl's single-letter options that consume a value terminate their cluster.
-# Keep the canonical names for the options whose values affect these rules.
-_CURL_SHORT_VALUES = {
-    "A": "user-agent", "b": "cookie", "c": "cookie-jar", "C": "continue-at",
-    "d": "data", "D": "dump-header", "e": "referer", "E": "cert", "F": "form",
-    "H": "header", "K": "config", "m": "max-time", "o": "output",
-    "P": "ftp-port", "Q": "quote", "r": "range", "t": "telnet-option",
-    "T": "upload-file", "u": "user", "U": "proxy-user", "w": "write-out",
-    "x": "proxy", "X": "request", "Y": "speed-limit", "y": "speed-time",
-    "z": "time-cond",
-}
-_CURL_AT_FILE = frozenset({
-    "data", "data-ascii", "data-binary", "header", "json", "proxy-header", "url",
-})
-_CURL_VALUE_OPTIONS = frozenset(_CURL_SHORT_VALUES.values()) | _CURL_AT_FILE | {
-    "abstract-unix-socket", "alt-svc", "aws-sigv4", "cacert", "capath",
-    "cert-type", "connect-timeout", "connect-to", "crlfile", "data-raw",
-    "data-urlencode", "delegation", "dns-interface", "dns-ipv4-addr",
-    "dns-ipv6-addr", "dns-servers", "doh-url", "egd-file", "engine",
-    "etag-compare", "etag-save", "expect100-timeout", "form-string",
-    "ftp-account", "ftp-alternative-to-user", "happy-eyeballs-timeout-ms",
-    "hsts", "interface", "ip-tos", "keepalive-cnt", "keepalive-time",
-    "key", "key-type", "knownhosts", "limit-rate", "local-port", "login-options",
-    "max-filesize", "max-redirs", "netrc-file", "noproxy", "oauth2-bearer",
-    "output-dir", "parallel-max", "pass", "pinnedpubkey", "preproxy", "proto",
-    "proto-default", "proto-redir", "proxy-cacert", "proxy-capath", "proxy-cert",
-    "proxy-cert-type", "proxy-ciphers", "proxy-crlfile", "proxy-key",
-    "proxy-key-type", "proxy-pass", "proxy-pinnedpubkey", "proxy-service-name",
-    "proxy-tls13-ciphers", "proxy-tlsauthtype", "proxy-tlspassword",
-    "proxy-tlsuser", "pubkey", "rate", "request-target", "resolve", "retry",
-    "retry-delay", "retry-max-time", "sasl-authzid", "service-name", "socks4",
-    "socks4a", "socks5", "socks5-gssapi-service", "socks5-hostname", "ssl-sessions",
-    "stderr", "tcp-keepcnt", "tls-max", "tls13-ciphers", "tlsauthtype",
-    "tlspassword", "tlsuser", "trace", "trace-ascii", "trace-config",
-    "unix-socket", "url-query", "variable", "vlan-priority",
-}
-_CURL_AUTH_SWITCHES = frozenset({
-    "compressed", "connect-timeout", "data", "data-ascii", "data-binary",
-    "data-raw", "data-urlencode", "disable", "fail", "fail-with-body", "form",
-    "form-string", "get", "globoff", "head", "header", "http1.0", "http1.1",
-    "http2", "http2-prior-knowledge", "ipv4", "ipv6", "json", "max-time",
-    "no-buffer", "output", "output-dir", "request", "retry", "retry-delay",
-    "retry-max-time", "show-error", "silent", "upload-file", "url-query",
-    "user-agent", "write-out",
-    "-4", "-6", "-f", "-g", "-G", "-I", "-N", "-q", "-S", "-s",
-})
 _RE_CURL_CONFIG_OPTION = re.compile(r"\s*(-{0,2}[A-Za-z0-9-]+)")
 _RE_CURL_CONFIG_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _CURL_CONFIG_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "v": "\v"}
@@ -133,33 +97,6 @@ _WGET_LONG_VALUE_OPTIONS = frozenset({
     "referer", "reject", "save-cookies", "timeout", "tries", "user", "user-agent",
     "wait", "waitretry",
 })
-
-
-def _curl_operands(argv):
-    """(option name, value, argv index) for the URL slots and option operands."""
-    args = iter(enumerate(argv))
-    scanning = True
-    for index, arg in args:
-        if scanning and arg == "--":
-            scanning = False
-        elif scanning and arg.startswith("--"):
-            name, separator, value = arg[2:].partition("=")
-            if not separator and name.removeprefix("expand-") in _CURL_VALUE_OPTIONS:
-                index, value = next(args, (index, ""))
-            yield name, value, index
-        elif scanning and arg.startswith("-") and len(arg) > 1:
-            for offset, flag in enumerate(arg[1:], 2):
-                name = _CURL_SHORT_VALUES.get(flag)
-                if name is None:
-                    yield "-" + flag, "", index
-                    continue
-                value = arg[offset:]
-                if not value:
-                    index, value = next(args, (index, ""))
-                yield name, value, index
-                break
-        else:
-            yield "url", arg, index
 
 
 def _curl_config_options(body):
@@ -333,6 +270,7 @@ def _credential_exfiltration(head):
 
 def _check_exfiltration(
     command: str, raw_tokens: list[str], *, words=None, head_index=None, check_env=True,
+    literal_substitutions=False,
 ) -> SecurityDecision | None:
     # Raw socket exfiltration
     if "/dev/tcp/" in command or "/dev/udp/" in command:
@@ -348,8 +286,8 @@ def _check_exfiltration(
 
     head = os.path.basename(tokens[0])
     if head in _NETWORK_CLIENTS or head in _DNS_TOOLS or head in ("ping", "traceroute"):
-        # Check for subshell command substitutions inside network commands
-        if "$(" in command or "`" in command:
+        # The caller can prove that curl's marker is literal shell text.
+        if ("$(" in command or "`" in command) and not (head == "curl" and literal_substitutions):
             return SecurityDecision(
                 decision="deny",
                 reason=f"Command substitution in network client '{head}' is prohibited (potential exfiltration)",

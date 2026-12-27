@@ -1,18 +1,20 @@
-"""actx security gate - T1: sensitive file & credential access (TK-59 split).
-
-Body unchanged from the pre-split monolith - see tools/ast_identity_check.py.
-"""
+"""T1 security checks for sensitive paths, credentials and environment reads."""
 
 import fnmatch
 import functools
+import json
 import os
 import posixpath
 import re
 
 from .common import (
     SecurityDecision,
+    _GateTokens,
     _confirmed_asks,
+    _curl_operands,
     _matches_new_secret_substrings,
+    _operation_tokens,
+    _plain_invocation,
     _quick_check_hit,
     _record_ask,
     _split_shell_words,
@@ -22,6 +24,7 @@ from .common import (
     _RE_EXFIL_VARS,
     _RE_SENSITIVE_QUICK_CHECK,
 )
+from .t6_git import _git_global_prefix
 
 
 # ----------------------------------------------------------------------
@@ -112,6 +115,9 @@ _GIT_READ_VERBS = frozenset({
     "show", "diff", "log", "blame", "cat-file", "grep", "archive",
     "annotate", "difftool",
 })
+
+_SOURCE_NAME = re.compile(r"(?:[\w-][\w.-]*/)*[\w-][\w.-]*\.(?:py|js|jsx|ts|tsx|sh|rs|go|rb|php|java|swift|kt)", re.ASCII)
+_CODEX_CACHE_MANIFEST = re.compile(r"\w[\w.-]*/\w[\w.-]*/[0-9][\w.+-]*/mcp\.json", re.ASCII)
 
 _ALLOWED_ENV_SUFFIXES = (
     ".example",
@@ -244,7 +250,7 @@ def _matches_protected_paths(candidate: str) -> bool:
     return False
 
 
-def _is_sensitive_path(path: str, check_secret_keywords: bool = False) -> bool:
+def _is_sensitive_path(path: str, check_secret_keywords: bool = False, *, source_metadata=False) -> bool:
     """Check whether a normalized path points to a protected credential or secret file.
 
     check_secret_keywords (TK-57 S1, REQ-01): the caller has already
@@ -253,6 +259,8 @@ def _is_sensitive_path(path: str, check_secret_keywords: bool = False) -> bool:
     'secret'/'apikey'/service-account keyword class. Defaults False so
     every other call site (network-exfiltration @file checks, recursive
     subshell checks) keeps its prior behavior unchanged.
+    source_metadata only removes the ambiguous credential-name heuristic
+    for an operand inspected as source metadata by the caller.
     """
     if not path:
         return False
@@ -366,7 +374,7 @@ def _is_sensitive_path(path: str, check_secret_keywords: bool = False) -> bool:
         return True
 
     # Secret keywords in filename: credentials, password, passwd
-    if "credentials" in base_lower or "password" in base_lower or "passwd" in base_lower:
+    if not source_metadata and ("credentials" in base_lower or "password" in base_lower or "passwd" in base_lower):
         return True
 
     # TK-57 S1 (STEP-01, REQ-01): secret/apikey/service-account keyword
@@ -438,6 +446,99 @@ _VARIABLE_LISTING_BUILTINS = frozenset({"export", "declare", "typeset", "readonl
 
 # awk / jq program text naming the environment.
 _RE_PROGRAM_ENV = re.compile(r"\bENVIRON\b|\$ENV\b")
+_AWK_HEADS = frozenset({"awk", "gawk", "mawk", "nawk"})
+_RE_AWK_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_RE_JQ_SHORT_SWITCHES = re.compile(r"-[RsncrjSaCMeVh]+\Z")
+_JQ_SWITCHES = frozenset({
+    "--null-input", "--raw-input", "--slurp", "--compact-output", "--raw-output",
+    "--raw-output0", "--join-output", "--ascii-output", "--sort-keys",
+    "--color-output", "--monochrome-output", "--tab", "--unbuffered", "--stream",
+    "--stream-errors", "--seq", "--args", "--jsonargs", "--exit-status",
+})
+_CURL_JSON_BODY_OPTIONS = frozenset({"json", "data", "data-ascii", "data-binary", "data-raw"})
+
+
+def _jq_data_positions(args):
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg in ("--arg", "--argjson", "--rawfile", "--slurpfile"):
+            if index + 2 >= len(args):
+                break
+            if arg in ("--arg", "--argjson"):
+                yield index + 1
+                yield index + 2
+            index += 3
+        elif arg in ("--indent", "--library-path", "-L"):
+            index += 2
+        elif (
+            arg.startswith("-") and arg != "-" and not arg.startswith("-L")
+            and arg not in _JQ_SWITCHES and not _RE_JQ_SHORT_SWITCHES.fullmatch(arg)
+        ):
+            break
+        else:
+            index += 1
+
+
+def _awk_data_positions(args):
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg.startswith("-v"):
+            if arg == "-v":
+                index += 1
+                assignment = args[index] if index < len(args) else ""
+            else:
+                assignment = arg[2:]
+            if not _RE_AWK_ASSIGNMENT.match(assignment):
+                break
+            yield index
+        elif arg in ("-F", "-f"):
+            index += 1
+        elif not arg.startswith(("-F", "-f")):
+            break
+        index += 1
+
+
+def _program_reads_environment(head, args, tokens, raw_tokens):
+    literal = isinstance(raw_tokens, _GateTokens) and raw_tokens.literal_argv() is not None
+    if literal:
+        # A quoted '>' is an argv word here, even if the legacy redirect scan
+        # would treat it as an operator and consume the following argument.
+        args = tokens[1:]
+    hits = {i for i, arg in enumerate(args) if _RE_PROGRAM_ENV.search(arg) or (head == "jq" and arg == "env")}
+    if not hits or not literal:
+        return bool(hits)
+    argv = _operation_tokens(raw_tokens)[1:]
+    if not _plain_invocation(raw_tokens, len(raw_tokens) - len(argv) - 1):
+        return True
+    text_positions = _jq_data_positions(argv) if head == "jq" else _awk_data_positions(argv)
+    return bool(hits.difference(text_positions))
+
+
+def _curl_json_body_positions(raw_tokens):
+    words = getattr(raw_tokens, "source_words", ())
+    if not words or any(word.expands or word.glob for word in words):
+        return
+    args = _operation_tokens(raw_tokens)[1:]
+    first_arg = len(words) - len(args)
+    if not _plain_invocation(raw_tokens, first_arg - 1):
+        return
+    for name, value, index in _curl_operands(args, known_prefix=True):
+        if (
+            name not in _CURL_JSON_BODY_OPTIONS or not value.lstrip().startswith(("{", "["))
+            or words[first_arg + index].value != args[index]
+        ):
+            continue
+        try:
+            json.loads(value)
+        except (ValueError, RecursionError):
+            continue
+        # argv starts after the effective head. The unwrapped scan keeps any
+        # consumed prefix options at the end, outside these body positions.
+        yield index + 1
 
 # Per interpreter: (last letters of a single-dash flag cluster that takes the
 # inline code as its value, flags with a separate value that is not the
@@ -446,7 +547,13 @@ _NODE_VALUE_FLAGS = frozenset({
     "-r", "-C", "--require", "--import", "--loader", "--experimental-loader",
     "--env-file", "--conditions", "--title", "--stack-size", "--disable-warning",
 })
+_PYTHON_BOOL_FLAGS = frozenset({
+    "-b", "-B", "-d", "-E", "-h", "-i", "-I", "-O", "-OO", "-P", "-q", "-s",
+    "-S", "-t", "-u", "-v", "-V", "-x", "--help", "--help-env",
+    "--help-xoptions", "--help-all",
+})
 _INTERPRETER_FLAGS = {
+    # Python uses this legacy option scan only for arguments delegated by -m.
     "python": ("c", frozenset({"-W", "-X", "-m"})),
     "node": ("ep", _NODE_VALUE_FLAGS),
     "nodejs": ("ep", _NODE_VALUE_FLAGS),
@@ -458,12 +565,19 @@ _INTERPRETER_FLAGS = {
     "lua": ("e", frozenset({"-l"})),
 }
 
+_INLINE_PATH_MARKERS = (
+    ".env", "id_rsa", "id_ed25519", "credentials", "/etc/shadow", "authorized_keys",
+    "known_hosts", "/etc/sudoers", ".codex-global-state", ".netrc", ".kube",
+)
+_PYTHON_OUTPUT_METHODS = frozenset({"write", "writelines", "write_text", "write_bytes"})
+
 _RE_REDIRECTION = re.compile(r"[0-9]*[<>]+&?")
 # ps flags whose next token is a value, not a BSD option cluster.
 _PS_VALUE_FLAG_LETTERS = "CpqstuUgGoO"
 
 # Inline interpreter code that can reach the process environment. Plain
-# word rules, no per-language parsing: `environ`/`environb` as a whole word
+# word rules after recognized Python assignments are accounted for:
+# `environ`/`environb` as a whole word
 # (os.environ, from os import environ, /proc/self/environ; not "environment"),
 # `__dict__`, vars() / vars(os) (module namespace of os), ENV as a whole word
 # (ruby, perl, php; not ENV_NAME) and php $_ENV, a quoted "env" (process["env"]), getenv()
@@ -501,11 +615,43 @@ def _drop_redirections(tokens: list[str]) -> list[str]:
     return words
 
 
+def _python_input(args: list[str]) -> tuple[str, int, str]:
+    """Return the Python program source role, its argv index and inline text."""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if not arg or arg == "-" or not arg.startswith("-"):
+            return ("stdin" if arg == "-" else "file"), index, ""
+        if arg == "--":
+            next_arg = args[index + 1] if index + 1 < len(args) else "-"
+            return ("stdin" if next_arg == "-" else "file"), index, ""
+        if arg in ("-h", "-V") or arg.startswith(("--help", "--version")):
+            return "none", index, ""
+        if arg == "--check-hash-based-pycs":
+            index += 2
+            continue
+        if arg.startswith("--"):
+            return "unknown", index, ""
+        skip = 1
+        for offset, flag in enumerate(arg[1:], 2):
+            if flag == "c":
+                if arg[offset:]:
+                    return "inline", index, arg[offset:]
+                return "inline", index + 1, args[index + 1] if index + 1 < len(args) else ""
+            if flag == "m":
+                return "module", index if arg[offset:] else index + 1, ""
+            if flag in "WX":
+                skip = 1 if arg[offset:] else 2
+                break
+            if "-" + flag not in _PYTHON_BOOL_FLAGS:
+                return "unknown", index, ""
+        index += skip
+    return "stdin", len(args), ""
+
+
 def _inline_code(head: str, args: list[str]) -> str | None:
-    """Code passed on an interpreter command line, or None. Only the
-    interpreter's own flags are scanned: the first operand (script, `deno
-    run|test`) ends them, so script arguments never count."""
-    letters, value_flags = _INTERPRETER_FLAGS["python" if head.startswith("python") else head]
+    """Check an interpreter or module's leading code options before its operands."""
+    letters, value_flags = _INTERPRETER_FLAGS[head]
     i = 0
     while i < len(args):
         t = args[i]
@@ -518,7 +664,7 @@ def _inline_code(head: str, args: list[str]) -> str | None:
             return None
         if t.startswith(("--eval=", "--print=")):
             return t.split("=", 1)[1]
-        if head.startswith("python") and t.startswith("-c") and len(t) > 2:
+        if head == "python" and t.startswith("-c") and len(t) > 2:
             return t[2:]
         if t in ("--print", "--eval") or (len(t) > 1 and t[0] == "-" and t[1] != "-" and t[-1] in letters):
             if t == "-p" and i + 1 < len(args) and args[i + 1].startswith("-"):
@@ -526,6 +672,100 @@ def _inline_code(head: str, args: list[str]) -> str | None:
                 continue
             return args[i + 1] if i + 1 < len(args) else ""
         i += 2 if t in value_flags else 1
+    return None
+
+
+def _python_environment_reads(source, tree):
+    if tree is not None and "environ" in source:
+        import ast
+
+        # Mask only receivers that are used to assign entries. Other uses of
+        # that same receiver, including reads inside the new values, remain.
+        update_receivers = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Subscript):
+                receiver = node.targets[0].value
+            elif (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "update"
+                and (not node.args or (len(node.args) == 1 and isinstance(node.args[0], ast.Dict)))
+                and all(keyword.arg is not None for keyword in node.keywords)
+            ):
+                receiver = node.func.value
+            else:
+                continue
+            if (isinstance(receiver, ast.Attribute) and receiver.attr in ("environ", "environb")
+                    and isinstance(receiver.value, ast.Name) and receiver.value.id == "os"):
+                update_receivers.append(receiver)
+        if update_receivers:
+            lines = [bytearray(line) for line in source.encode().split(b"\n")]
+            for node in update_receivers:
+                for line_idx in range(node.lineno - 1, node.end_lineno):
+                    line = lines[line_idx]
+                    start = node.col_offset if line_idx == node.lineno - 1 else 0
+                    end = node.end_col_offset if line_idx == node.end_lineno - 1 else len(line)
+                    line[start:end] = b" " * (end - start)
+            source = b"\n".join(lines).decode()
+    return bool(_RE_INLINE_ENV_DUMP.search(source)) or (
+        "getenv" in source and bool(_RE_SECRET_VAR_NAME.search(source))
+    )
+
+
+def _check_inline_credentials(head, source, *, python=False):
+    markers = tuple(marker for marker in _INLINE_PATH_MARKERS if marker in source)
+    tree = None
+    if python and (markers or _quick_check_hit(source) or _RE_INLINE_ENV_DUMP.search(source)):
+        import ast
+
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            pass
+    if tree is None:
+        hit = next((p for p in markers if p != ".env" or not _env_hits_are_attributes(source)), None)
+    else:
+        nodes = tuple(ast.walk(tree))
+        text_arguments = {
+            node.args[0] for node in nodes if isinstance(node, ast.Call) and node.args
+            and isinstance(node.func, ast.Attribute) and node.func.attr in _PYTHON_OUTPUT_METHODS
+            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+            and re.fullmatch(r"[\w ]+", node.args[0].value)
+        }
+        print_rebound = any(isinstance(node, ast.Name) and node.id == "print"
+                            and not isinstance(node.ctx, ast.Load) for node in nodes)
+        if not print_rebound:
+            text_arguments.update(
+                arg for node in nodes if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name) and node.func.id == "print"
+                for arg in node.args if isinstance(arg, ast.Constant)
+                and isinstance(arg.value, str) and re.fullmatch(r"[\w ]+", arg.value)
+            )
+        literals = [node.value if isinstance(node.value, str) else os.fsdecode(node.value)
+                    for node in nodes if isinstance(node, ast.Constant)
+                    and isinstance(node.value, (str, bytes)) and node not in text_arguments]
+        hit = next((p for p in markers if any(p in text for text in literals)), None)
+        if hit is None:
+            hit = next((text for text in literals if _is_sensitive_path(text, check_secret_keywords=True)), None)
+    if hit is not None:
+        return SecurityDecision(
+            decision="deny",
+            reason=f"Inline {head} script accesses sensitive path '{hit}'",
+            category="T1_CREDENTIAL_ACCESS",
+        )
+    if _python_environment_reads(source, tree) or (".env" in markers and (
+        tree is None or any(isinstance(node, ast.Attribute) and node.attr == "env" for node in nodes)
+    )):
+        return SecurityDecision(
+            decision="deny",
+            reason=f"Inline {head} script dumps process environment secrets",
+            category="T1_CREDENTIAL_ACCESS",
+        )
+    if any(net_mod in source for net_mod in ("socket", "net.connect", "TCPSocket", "fsockopen", "urllib.request", "requests")):
+        return SecurityDecision(
+            decision="deny",
+            reason=f"Inline {head} script establishes network connections",
+            category="T3_OBFUSCATION_EVAL",
+        )
     return None
 
 
@@ -574,6 +814,35 @@ def _env_is_effective_head(raw_tokens: list[str]) -> bool:
     return bool(base) and os.path.basename(base[0]) == "env"
 
 
+def _ls_metadata_operands(head, words, command):
+    if head != "ls" or "<" in command or ">" in command:
+        return set(), False
+    operands = set()
+    directory_entry = False
+    end_options = False
+    for index, word in enumerate(words[1:], 1):
+        if not end_options and word == "--":
+            end_options = True
+            continue
+        if not end_options and word.startswith("-"):
+            if word == "--directory":
+                directory_entry = True
+            elif re.fullmatch(r"-[aAdFfilnps1]+", word):
+                directory_entry |= "d" in word
+            else:
+                return set(), False
+        else:
+            operands.add(index)
+    return operands, directory_entry
+
+
+def _is_codex_cache_manifest(path):
+    prefix = posixpath.join(os.path.expanduser("~"), ".codex/plugins/cache") + "/"
+    expanded = os.path.expandvars(os.path.expanduser(path))
+    relative = expanded.removeprefix(prefix)
+    return relative != expanded and bool(_CODEX_CACHE_MANIFEST.fullmatch(relative))
+
+
 def _check_sensitive_paths(command: str, raw_tokens: list[str]) -> SecurityDecision | None:
     asks = []
     deny = _check_sensitive_operation(command, raw_tokens, asks)
@@ -599,7 +868,7 @@ def _check_sensitive_operation(command, raw_tokens, asks):
 
     tokens = _unwrap_tokens(raw_tokens)
     words = _drop_redirections(tokens) if "<" in command or ">" in command else tokens
-    excluded_src = None
+    excluded_indices = set()
 
     # Special case: 'env' or assignments alone without a subsequent command.
     # Parity behind an actx prefix (TK-39): `actx run env` / `actx --raw run
@@ -632,9 +901,13 @@ def _check_sensitive_operation(command, raw_tokens, asks):
 
     # Special case: shell wrappers (sh, bash, zsh, dash, ksh, fish) with -c, -lc, -ilc, -ec
     if head in ("sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "busybox") and len(tokens) >= 2:
+        from .engine import _c_operand_index, evaluate_security
+        source_idx = _c_operand_index(tokens, 0)
+        if source_idx is not None:
+            excluded_indices.add(source_idx)
         c_opt_idx = -1
         for i, t in enumerate(tokens[1:], 1):
-            if t.startswith("-") and "c" in t:
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t):
                 c_opt_idx = i
                 break
         if c_opt_idx != -1:
@@ -643,63 +916,36 @@ def _check_sensitive_operation(command, raw_tokens, asks):
             while target_idx < len(tokens) and tokens[target_idx] == "--":
                 target_idx += 1
             if target_idx < len(tokens):
-                inner_cmd = tokens[target_idx]
-                # Back-edge (TK-59 STEP-R2): local import avoids a t1_paths
-                # <-> engine module cycle (engine imports _check_sensitive_
-                # paths at module load time).
-                from .engine import evaluate_security
-                inner_dec = evaluate_security(inner_cmd, _nested=True)
-                if inner_dec.decision == "deny":
-                    return inner_dec
-                if inner_dec.decision == "ask":
-                    _record_ask(asks, inner_dec, ("shell argument", target_idx + 1))
+                if not getattr(raw_tokens, "structured_shell_body", False):
+                    inner_dec = evaluate_security(tokens[target_idx], _nested=True)
+                    if inner_dec.decision == "deny":
+                        return inner_dec
+                    if inner_dec.decision == "ask":
+                        _record_ask(asks, inner_dec, ("shell argument", target_idx + 1))
 
     # Special case: language runtime inline evaluation (-c, -e, -r, --eval)
     if (
         head.startswith("python")
         or head in ("node", "nodejs", "ruby", "perl", "php", "lua", "bun", "deno")
     ) and len(tokens) >= 2:
-        script_body = _inline_code(head, tokens[1:])
+        python = head.startswith("python")
+        if python:
+            mode, index, script_body = _python_input(tokens[1:])
+            if mode == "inline":
+                excluded_indices.add(index + 1)
+            else:
+                if words is not tokens:
+                    mode, index, _ = _python_input(words[1:])
+                if mode == "module":
+                    # The module owns these options. Inspect potential code
+                    # for T1 without treating it as the interpreter's -c.
+                    script_body = _inline_code("python", words[index + 2:])
+        else:
+            script_body = _inline_code(head, tokens[1:])
         if script_body:
-            # Check for sensitive path tokens or exfiltration in inline script
-            for bad_token in (
-                ".env",
-                "id_rsa",
-                "id_ed25519",
-                "credentials",
-                "/etc/shadow",
-                "authorized_keys",
-                "known_hosts",
-                "/etc/sudoers",
-                ".codex-global-state",
-                ".netrc",
-                ".kube",
-            ):
-                if bad_token in script_body:
-                    reason = f"Inline {head} script accesses sensitive path '{bad_token}'"
-                    if bad_token == ".env" and _env_hits_are_attributes(script_body):
-                        reason = f"Inline {head} script dumps process environment secrets"
-                    return SecurityDecision(
-                        decision="deny",
-                        reason=reason,
-                        category="T1_CREDENTIAL_ACCESS",
-                    )
-            # Check for env dumping in inline script
-            if _RE_INLINE_ENV_DUMP.search(script_body) or (
-                "getenv" in script_body and _RE_SECRET_VAR_NAME.search(script_body)
-            ):
-                return SecurityDecision(
-                    decision="deny",
-                    reason=f"Inline {head} script dumps process environment secrets",
-                    category="T1_CREDENTIAL_ACCESS",
-                )
-            # Check for socket connections in inline script
-            if any(net_mod in script_body for net_mod in ("socket", "net.connect", "TCPSocket", "fsockopen", "urllib.request", "requests")):
-                return SecurityDecision(
-                    decision="deny",
-                    reason=f"Inline {head} script establishes network connections",
-                    category="T3_OBFUSCATION_EVAL",
-                )
+            decision = _check_inline_credentials(head, script_body, python=python)
+            if decision:
+                return decision
 
     # Special case: environment variable dumping (printenv, env, builtins,
     # ps, awk/jq program text). Argument tests run on `words` - redirections
@@ -717,8 +963,7 @@ def _check_sensitive_operation(command, raw_tokens, asks):
     if (
         _lists_shell_variables(whead, wargs)
         or (whead == "ps" and _ps_prints_environment(wargs))
-        or (whead in ("awk", "gawk", "mawk", "nawk", "jq") and any(_RE_PROGRAM_ENV.search(a) for a in wargs))
-        or (whead == "jq" and "env" in wargs)
+        or ((whead == "jq" or whead in _AWK_HEADS) and _program_reads_environment(whead, wargs, tokens, raw_tokens))
     ):
         return SecurityDecision(
             decision="deny",
@@ -762,29 +1007,48 @@ def _check_sensitive_operation(command, raw_tokens, asks):
     if not _quick_check_hit(command):
         return None
 
-    # Exclusions for safe developer tools (git commit messages, branch/tag names, grep regex patterns, pytest filter)
-    excluded_tokens = set()
+    # Exclude positional text roles, never an equal value used in another role.
+    if head == "devin" and tokens[1:2] == ["-p"]:
+        excluded_indices.add(2)
+    if head == "curl":
+        excluded_indices.update(_curl_json_body_positions(raw_tokens))
     # TK-60 STEP-G1 (REQ-09): grep/rg/git-grep pattern exclusion is by
     # INDEX, not by string value - `grep client_secret client_secret` has
     # a search-pattern token and a file-operand token that are textually
     # identical; a value-based exclusion set would exclude both (the
     # operand escapes T1 entirely), an index-based one excludes only the
     # pattern's own argument slot.
-    excluded_indices = set()
-    if head == "git" and len(tokens) >= 2:
-        for idx, tok in enumerate(tokens[1:], 1):
-            if tok in ("-m", "--message") and idx + 1 < len(tokens):
-                excluded_tokens.add(tokens[idx + 1])
-            elif tok.startswith("--message=") or tok.startswith("-m="):
-                excluded_tokens.add(tok)
-            if tokens[1] in ("branch", "tag", "checkout", "switch") and tok not in ("branch", "tag", "checkout", "switch") and not tok.startswith("-"):
-                excluded_tokens.add(tok)
+    git_verb = None
+    git_arg_start = 0
+    if head == "git":
+        git_words = tokens if tokens[0] == "git" else ["git", *tokens[1:]]
+        git_verb_index, _ = _git_global_prefix(git_words)
+        if git_verb_index >= 0:
+            git_verb = tokens[git_verb_index]
+            git_arg_start = git_verb_index + 1
+
+    if git_verb in ("commit", "branch", "tag", "checkout", "switch"):
+        file_or_ref_value = None
+        for idx, tok in enumerate(tokens[git_arg_start:], git_arg_start):
+            if idx == file_or_ref_value or idx in excluded_indices:
+                continue
+            if tok == "--":
+                break
+            if git_verb in ("commit", "tag"):
+                if tok in ("-m", "--message") and idx + 1 < len(tokens):
+                    excluded_indices.add(idx + 1)
+                elif tok.startswith(("--message=", "-m=")):
+                    excluded_indices.add(idx)
+                elif tok in ("-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "-t", "--template"):
+                    file_or_ref_value = idx + 1
+            if git_verb != "commit" and not tok.startswith("-"):
+                excluded_indices.add(idx)
 
     # TK-57 S1 (REQ-01): `git grep`'s pattern argument is excluded the same
     # way a bare grep's is (offset by the extra 'git'+'grep' tokens). The
     # file-list operand of -f/--file (a real path, not a text pattern) is
     # never added here - REQ-09 G1: it stays a T1-checked operand.
-    if head == "git" and len(tokens) >= 3 and tokens[1] == "grep":
+    if git_verb == "grep":
         # Perf (TK-60 STEP-W4/F): has_f, the -e/--regexp scan and the
         # first-positional fallback are independent per-token checks over
         # the same tokens[2:] range - merged into a single pass instead of
@@ -796,7 +1060,7 @@ def _check_sensitive_operation(command, raw_tokens, asks):
         has_f = False
         pattern_via_e = False
         first_positional_idx = None
-        for idx, tok in enumerate(tokens[2:], 2):
+        for idx, tok in enumerate(tokens[git_arg_start:], git_arg_start):
             if tok in ("-f", "--file") or (tok.startswith("-f") and len(tok) > 2) or tok.startswith("--file="):
                 has_f = True
             if tok in ("-e", "--regexp") and idx + 1 < len(tokens):
@@ -834,15 +1098,17 @@ def _check_sensitive_operation(command, raw_tokens, asks):
 
     if head == "pytest" and len(tokens) >= 2:
         for idx, tok in enumerate(tokens[1:], 1):
+            if idx in excluded_indices:
+                continue
+            if tok == "--":
+                break
             if tok in ("-k", "-m") and idx + 1 < len(tokens):
-                excluded_tokens.add(tokens[idx + 1])
+                excluded_indices.add(idx + 1)
 
     # TK-57 S1 (REQ-01) condition (b): non-flag operands of file-read heads
     # and git's own read verbs are in scope for the secret-keyword class
     # even when the operand itself isn't path-like (bare `cat api_key`).
-    secret_keyword_head = head in _SECRET_KEYWORD_FILE_HEADS or (
-        head == "git" and len(tokens) >= 2 and tokens[1] in _GIT_READ_VERBS
-    )
+    secret_keyword_head = head in _SECRET_KEYWORD_FILE_HEADS or git_verb in _GIT_READ_VERBS
     # Perf: a new-record substring can only appear in a token if it also
     # appears somewhere in the full command (tokens are substrings of it) -
     # so the extra per-token substring scan only runs when this one,
@@ -854,8 +1120,9 @@ def _check_sensitive_operation(command, raw_tokens, asks):
     # A repeated literal has the same lexical hint within this operation.
     no_credential_hint = set()
     # Generic file reader / flag / argument / shell redirection inspection
+    metadata, directory_entry = _ls_metadata_operands(head, tokens, command)
     for idx, tok in enumerate(tokens):
-        if idx in excluded_indices or tok in excluded_tokens or tok == excluded_src or tok in no_credential_hint:
+        if idx in excluded_indices or tok in no_credential_hint:
             continue
         clean = _strip_redirection(tok).strip("'\"")
         if not clean:
@@ -874,7 +1141,12 @@ def _check_sensitive_operation(command, raw_tokens, asks):
         check_kw = ("/" in clean or "." in clean) or (
             secret_keyword_head and idx != 0 and not clean.startswith("-")
         )
-        if _is_sensitive_path(clean, check_secret_keywords=check_kw):
+        source_metadata = idx in metadata and bool(_SOURCE_NAME.fullmatch(clean.removeprefix("./")))
+        if idx == 0 and "/" in clean and _SOURCE_NAME.fullmatch(os.path.basename(clean)):
+            check_kw = False
+        if idx in metadata and directory_entry and _is_codex_cache_manifest(clean):
+            continue
+        if _is_sensitive_path(clean, check_secret_keywords=check_kw, source_metadata=source_metadata):
             return SecurityDecision(
                 decision="deny",
                 reason=f"Access to sensitive credential/file '{clean}' is prohibited",

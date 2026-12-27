@@ -1,4 +1,4 @@
-"""Hang policy: never-wrap registry, timeout classes, prompt detection.
+"""Hang policy: reasons to refuse capture, timeout classes, prompt detection.
 
 Pure data + argv-token predicates; no execution, no shell. Token equality
 only (no substrings), like the tail -f precedent in rewriter.py.
@@ -8,6 +8,8 @@ live in config.DEFAULT_CONFIG.
 """
 
 from actx_lib import cli_families
+
+_REASON_PRIORITY = {"stream": 0, "unknown": 1, "interactive": 2, "protected": 3}
 
 # Flags that make a command stream forever (exact tokens).
 _STREAM_FLAGS = frozenset({"-f", "--follow"})
@@ -19,7 +21,13 @@ _KUBECTL_WATCH_FLAGS = frozenset({"-w", "--watch", "--watch-only"})
 # kubectl object types whose payloads are secret-bearing (N-F3a): base64
 # secret values carry no pattern words, so redaction cannot catch them -
 # the only safe verdict is never-wrap (exit 125, nothing captured).
-_KUBECTL_SECRET_TYPES = frozenset({"secret", "secrets", "configmap", "cm"})
+_KUBECTL_PROTECTED_TYPES = frozenset({"secret", "secrets", "configmap", "configmaps", "cm"})
+_KUBECTL_RESOURCE_SELECTORS = frozenset({"-f", "--filename", "-k", "--kustomize"})
+_KUBECTL_NONSTANDARD_STREAM_FLAGS = frozenset({
+    "--request-timeout", "--subresource", "--profile",
+})
+_TRUE_BOOL_VALUES = frozenset({"1", "t", "T", "true", "True", "TRUE"})
+_FALSE_BOOL_VALUES = frozenset({"0", "f", "F", "false", "False", "FALSE"})
 
 _LOGIN_HEADS = frozenset({
     "wrangler", "railway", "gcloud", "vercel", "netlify", "supabase",
@@ -92,13 +100,7 @@ def _is_tail(argv):
 
 def _is_kubectl(argv):
     if argv[0] != "kubectl" or len(argv) < 2:
-        return False
-    rest = argv[1:]
-    for idx, tok in enumerate(rest):
-        if tok in ("port-forward", "attach"):
-            return True
-        if tok == "logs":
-            return any(t in _STREAM_FLAGS for t in rest[idx + 1:])
+        return None
     # TK-40: effective tokens (head dropped, -n prod / --namespace=prod /
     # -A skipped via cli_families.effective_verbs - one skip-logic source).
     # TK-63: the other valued globals of `kubectl options` are skipped too,
@@ -111,15 +113,22 @@ def _is_kubectl(argv):
         (i for i, t in enumerate(tokens or ()) if not t.startswith("-")), None
     )
     if verb_idx is None:
-        return False
+        return None
     verb = tokens[verb_idx]
-    if verb in ("get", "events") and any(t in _KUBECTL_WATCH_FLAGS for t in tokens):
-        return True  # N-F4: watch streams forever
+    operands = tokens[verb_idx + 1:]
+    if verb in ("port-forward", "attach"):
+        return "interactive" if verb == "attach" else "unknown"
+    if verb == "logs":
+        return "stream" if any(t in _STREAM_FLAGS for t in operands) else None
+    # Manual capture has no admission proof for arbitrary options. Any
+    # remaining positional could be the type after an unrecognised option.
     if verb in ("get", "describe") and any(
-        t in _KUBECTL_SECRET_TYPES for t in tokens[verb_idx + 1:]
+        _protected_kubectl_type((t,)) for t in operands if not t.startswith("-")
     ):
-        return True  # N-F3a: base64 secrets dodge pattern redaction
-    return False
+        return "protected"  # N-F3a: base64 values dodge pattern redaction
+    if verb in ("get", "events") and any(t in _KUBECTL_WATCH_FLAGS for t in tokens):
+        return "stream"
+    return None
 
 
 def _docker_subcommand_index(rest):
@@ -142,39 +151,39 @@ def _docker_subcommand_index(rest):
 
 def _is_docker(argv):
     if argv[0] != "docker" or len(argv) < 2:
-        return False
+        return None
     rest = argv[1:]
     if "compose" in rest:
         # Subcommand may sit behind global flags and compose-level flags
         # (docker --context x compose up, docker compose -f stack.yml up).
         after = rest[rest.index("compose") + 1:]
         if "attach" in after:
-            return True
+            return "interactive"
         if "up" in after:
             # detached form terminates; anything else streams
-            return not any(t in ("-d", "--detach") for t in after)
+            return None if any(t in ("-d", "--detach") for t in after) else "unknown"
         for idx, tok in enumerate(after):
             if tok == "logs":
                 # N-F5: RO ("compose", "logs") must not hang the wrapper;
                 # plain `compose logs` terminates, -f/--follow streams.
                 # Only flags AFTER the logs token count: a compose-level
                 # `-f x.yml` before it is a file flag, not --follow.
-                return any(t in _STREAM_FLAGS for t in after[idx + 1:])
-        return False
+                return "stream" if any(t in _STREAM_FLAGS for t in after[idx + 1:]) else None
+        return None
     # TK-63: the subcommand sits after docker's global options
     # (`docker -H x logs -f c`); -f/--follow count only after `logs`.
     sub_idx = _docker_subcommand_index(rest)
     if sub_idx is None:
-        return False
+        return None
     sub = rest[sub_idx]
     after = rest[sub_idx + 1:]
     if sub == "logs":
-        return any(t in _STREAM_FLAGS for t in after)
+        return "stream" if any(t in _STREAM_FLAGS for t in after) else None
     if sub == "stats":
-        return "--no-stream" not in after
+        return None if "--no-stream" in after else "stream"
     if sub == "attach":
-        return True
-    return False
+        return "interactive"
+    return None
 
 
 def _is_wrangler_tail(argv):
@@ -192,11 +201,9 @@ def _is_cloud_stream(argv):
     the table does not duplicate them."""
     verbs = cli_families.effective_verbs(argv)
     if verbs is None:
-        return False
-    return any(
-        tuple(verbs[: len(seq)]) == seq
-        for seq in cli_families.FAMILIES[argv[0]]["stream_specs"]
-    )
+        return None
+    return max((reason for seq, reason in cli_families.FAMILIES[argv[0]]["stream_specs"].items()
+                if tuple(verbs[:len(seq)]) == seq), key=_REASON_PRIORITY.__getitem__, default=None)
 
 
 def _is_jest_vitest_watch(argv):
@@ -222,27 +229,27 @@ def _is_watch_fuzz_debug(argv):
     rest = argv[1:]
     if head == "tsc":
         # tsc strips 1-2 dashes, case-insensitive; -w is the short form.
-        return any(t.lower().lstrip("-") in ("watch", "w") for t in rest)
+        return "unknown" if any(t.lower().lstrip("-") in ("watch", "w") for t in rest) else None
     if head == "ruff":
-        return "--watch" in rest
+        return "unknown" if "--watch" in rest else None
     if head == "go":
         for tok in rest:
             name = tok.lstrip("-").split("=", 1)[0]
             if name.startswith("test."):
                 name = name[5:]
             if name == "fuzz":
-                return True
-        return False
+                return "unknown"
+        return None
     if head == "vitest":
         for tok in rest:
             name = tok.split("=", 1)[0]
             if name in ("--inspect", "--inspect-brk", "--api",
                         "--browser") or name.startswith("--browser."):
-                return True
-        return False
+                return "interactive"
+        return None
     if head == "pytest":
-        return "--pdb" in rest
-    return False
+        return "interactive" if "--pdb" in rest else None
+    return None
 
 
 def _is_gh(argv):
@@ -264,15 +271,15 @@ def _is_redis_monitor(argv):
 
 def _is_flutter(argv):
     if argv[0] != "flutter" or len(argv) < 2:
-        return False
+        return None
     sub = argv[1]
     if sub in _FLUTTER_STREAM_SUBS:
-        return True
+        return "stream" if sub == "logs" else "interactive"
     if sub == "emulators":
-        return "--launch" in argv[2:]
+        return "unknown" if "--launch" in argv[2:] else None
     if sub == "doctor":
-        return "--android-licenses" in argv[2:]
-    return False
+        return "interactive" if "--android-licenses" in argv[2:] else None
+    return None
 
 
 def _is_login(argv):
@@ -327,22 +334,118 @@ def _is_xcodebuild_interactive(argv):
     return "-scheme" not in rest and "-destination" not in rest
 
 
-_NEVER_WRAP_PREDICATES = (
-    _is_tail,
-    _is_kubectl,
-    _is_docker,
-    _is_wrangler_tail,
-    _is_redis_monitor,
-    _is_flutter,
-    _is_login,
-    _is_repl,
-    _is_swift,
-    _is_xcodebuild_interactive,
-    _is_cloud_stream,
-    _is_gh,
-    _is_jest_vitest_watch,
-    _is_watch_fuzz_debug,
+_NEVER_WRAP_RULES = (
+    (_is_tail, "stream"),
+    (_is_kubectl, None),
+    (_is_docker, None),
+    (_is_wrangler_tail, "stream"),
+    (_is_redis_monitor, "protected"),
+    (_is_flutter, None),
+    (_is_login, "interactive"),
+    (_is_repl, "interactive"),
+    (_is_swift, "interactive"),
+    (_is_xcodebuild_interactive, "interactive"),
+    (_is_cloud_stream, None),
+    (_is_gh, "stream"),
+    (_is_jest_vitest_watch, "unknown"),
+    (_is_watch_fuzz_debug, None),
 )
+
+
+def _legacy_reason(argv):
+    best = None
+    for check, fixed_reason in _NEVER_WRAP_RULES:
+        result = check(argv)
+        if result:
+            reason = fixed_reason or result
+            if best is None or _REASON_PRIORITY[reason] > _REASON_PRIORITY[best]:
+                best = reason
+    return best
+
+
+def _protected_kubectl_type(operands):
+    if not operands:
+        return False
+    # kubectl accepts TYPE [NAME ...], TYPE[,TYPE...] and TYPE/NAME pairs.
+    # After the first operand, a plain word is a name, not a resource kind.
+    selectors = [operands[0], *(word for word in operands[1:] if "/" in word)]
+    return any(
+        selector.partition("/")[0].partition(".")[0].lower() in _KUBECTL_PROTECTED_TYPES
+        for word in selectors for selector in word.split(",")
+    )
+
+
+def _kubectl_get_target_shape(operands):
+    if not operands or not all(operands):
+        return False
+    first, *names = operands
+    if "/" in first:
+        return all(word.count("/") == 1 and all(word.split("/")) and "," not in word
+                   for word in operands)
+    return all(first.split(",")) and all("/" not in name and "," not in name for name in names)
+
+
+def matched_stream_reason(head, verbs, options, operands):
+    """Use the admitted grammar's verbs, option ownership, and operands.
+
+    Each option is (verb depth, declared flag, spelling, separate value).
+    Only a stream in this result qualifies for automatic client deferral.
+    """
+    if head == "docker" and verbs in (["logs"], ["compose", "logs"]):
+        if any(depth != len(verbs) or flag == "--until" for depth, flag, _, _ in options):
+            return "unknown"
+        if any(flag in _STREAM_FLAGS for _, flag, _, _ in options):
+            if verbs == ["compose", "logs"] or len(operands) == 1 and operands[0]:
+                return "stream"
+            return "unknown"
+        return None
+
+    if head != "kubectl":
+        return None
+    if verbs in (["get"], ["describe"]) and _protected_kubectl_type(operands):
+        return "protected"
+
+    flags = {flag for _, flag, _, _ in options}
+    if verbs in (["get"], ["events"]) and flags & _KUBECTL_WATCH_FLAGS:
+        if flags & (_KUBECTL_RESOURCE_SELECTORS | _KUBECTL_NONSTANDARD_STREAM_FLAGS):
+            return "unknown"
+        if verbs == ["get"] and not _kubectl_get_target_shape(operands):
+            return "unknown"
+        return "stream"
+
+    if verbs == ["logs"]:
+        return _kubectl_follow_reason(options, operands, flags)
+    return None
+
+
+def _kubectl_follow_reason(options, operands, flags):
+    # The admission grammar carries family-wide -f as a file option. The
+    # logs subcommand owns a boolean -f, so a separately consumed value
+    # belongs to the operands in that subcommand.
+    enabled = False
+    target_count = len(operands)
+    for depth, flag, spelling, value in options:
+        if flag not in _STREAM_FLAGS:
+            continue
+        if depth != 1:
+            return "unknown"
+        if spelling == flag:
+            enabled = True
+            target_count += bool(value)
+        elif spelling.startswith(flag + "="):
+            attached = spelling.split("=", 1)[1]
+            if attached not in _TRUE_BOOL_VALUES and attached not in _FALSE_BOOL_VALUES:
+                return "unknown"
+            enabled = attached in _TRUE_BOOL_VALUES
+        else:
+            return "unknown"
+    if not enabled:
+        return None
+    if flags & ((_KUBECTL_RESOURCE_SELECTORS - {"-f"}) | _KUBECTL_NONSTANDARD_STREAM_FLAGS):
+        return "unknown"
+    if 1 <= target_count <= 2 or flags & {"-l", "--selector"}:
+        return "stream"
+    return "unknown"
 
 
 def _is_docker_compose_long(argv):
@@ -371,11 +474,29 @@ def _is_generous(argv):
 def _classify(argv):
     if not argv:
         return "default"
-    if any(predicate(argv) for predicate in _NEVER_WRAP_PREDICATES):
+    if any(check(argv) for check, _ in _NEVER_WRAP_RULES):
         return "never_wrap"
     if _is_generous(argv):
         return "generous"
     return "default"
+
+
+def _normalized_argv(argv):
+    argv = list(argv)
+    while (split := cli_families.run_prefix_split(argv)) is not None:
+        argv = split[0]
+    if argv:
+        argv[0] = cli_families.head_key(argv[0])
+    return argv
+
+
+def never_wrap_reason(argv):
+    """Tell why the manual capture policy refuses this exec-array, if it does."""
+    try:
+        argv = _normalized_argv(argv)
+        return _legacy_reason(argv) if argv else None
+    except Exception:
+        return None
 
 
 def classify(argv):
@@ -387,13 +508,7 @@ def classify(argv):
     cli_families.run_prefix_split, as rewriter.output_class) is unwrapped
     first and the inner command's class is returned (TK-63)."""
     try:
-        argv = list(argv)
-        split = cli_families.run_prefix_split(argv)
-        if split is not None:
-            return classify(split[0])
-        if argv:
-            argv[0] = cli_families.head_key(argv[0])
-        return _classify(argv)
+        return _classify(_normalized_argv(argv))
     except Exception:
         return "default"
 

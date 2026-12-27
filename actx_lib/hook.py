@@ -210,6 +210,39 @@ def _ask_message(command, decision):
     return "\n".join(lines)
 
 
+def _gate(command, agent, data, args):
+    """Resolve every requirement before either transport can issue a rewrite."""
+    try:
+        result = security_gate.evaluate_security(command)
+    except Exception as exc:
+        if not _error_is_irreversible(command):
+            return None
+        result = security_gate.SecurityDecision("ask", _gate_error_reason(exc), "T6_GATE_ERROR")
+
+    if result is None or result.decision != "ask" or agent not in ("codex", "pi", "antigravity"):
+        return result
+    try:
+        from .confirmation_policy import resolve_confirmation
+
+        # Only a host-supplied directory can identify locked project inputs.
+        cwd = data.get("cwd")
+        if not isinstance(cwd, str) or any(args.get(k, cwd) != cwd for k in ("workdir", "cwd")):
+            cwd = None
+        resolution = resolve_confirmation(result, agent=agent, command=command, cwd=cwd)
+        if resolution.decision == "legacy" and agent == "pi":
+            return result
+        if resolution.decision == "defer":
+            return security_gate.SecurityDecision("defer", None, None)
+        message = "Blocked the entire command. A human confirmation cannot be verified."
+        for reason in resolution.reasons:
+            message += "\n- " + reason.translate(_CONTROL_TO_SPACE)
+        for argv in resolution.alternatives:
+            message += "\nSafe alternative: " + shlex.join(argv)
+    except Exception:
+        message = "Blocked the entire command. Could not verify required confirmation."
+    return security_gate.SecurityDecision("deny", message, None)
+
+
 def process(text, agent=None):
     try:
         data = json.loads(text)
@@ -236,34 +269,16 @@ def process(text, agent=None):
             print("actx hook: CommandLine is missing or not a string", file=sys.stderr)
             return None
 
-        try:
-            sec_res = security_gate.evaluate_security(command)
-        except Exception as exc:
-            # REQ-04 (TK-70): a gate failure on an irreversible command asks
-            # (force_ask is the Antigravity ask equivalent); every other
-            # command keeps the fail-open deferral.
-            if not _error_is_irreversible(command):
-                return None
-            return {
-                "decision": "force_ask",
-                "reason": _human_ask_message(
-                    command, "T6_GATE_ERROR", _gate_error_reason(exc)),
-            }
-
-        if sec_res is not None:
-            if sec_res.decision == "deny":
-                return {
-                    "decision": "deny",
-                    "reason": sec_res.reason,
-                }
-            if sec_res.decision == "ask":
-                return {
-                    "decision": "force_ask",
-                    "reason": _ask_message(command, sec_res),
-                }
+        sec_res = _gate(command, "antigravity", data, args)
+        if sec_res is None:
+            return None
+        if sec_res.decision == "deny":
+            return {"decision": "deny", "reason": sec_res.reason}
+        if sec_res.decision == "defer":
+            return {"decision": "ask", "reason": _AGY_DEFER_REASON}
 
         try:
-            rewritten = rewriter.rewrite(command)
+            rewritten = rewriter.rewrite_for_hook(command)
         except Exception:
             rewritten = None
 
@@ -305,32 +320,17 @@ def process(text, agent=None):
         print("actx hook: command is missing or not a string", file=sys.stderr)
         return None
 
-    # The policy is resolved before the gate so the gate-error path below
-    # emits its ask through the same mapping as a gate ask (REQ-04, TK-70):
-    # a Codex turn_id selects the codex policy, and pi turns the ask into a
-    # deny with its standard reason.
+    # An explicit client takes precedence over the Codex marker.
     turn_id = data.get("turn_id")
     if agent is None and isinstance(turn_id, str) and turn_id:
         agent = "codex"
     policy = AGENT_POLICIES.get(agent, AGENT_POLICIES[None])
     output = policy.get("output", "claude")
 
-    # 1. Evaluate Security Gatekeeper policies
-    try:
-        sec_res = security_gate.evaluate_security(command)
-    except Exception as exc:
-        # REQ-04 (TK-70): a gate failure on an irreversible command asks
-        # instead of failing open; every other command keeps the fail-open
-        # deferral to native harness permissions.
-        if not _error_is_irreversible(command):
-            return None
-        sec_res = security_gate.SecurityDecision(
-            decision="ask",
-            reason=_gate_error_reason(exc),
-            category="T6_GATE_ERROR",
-        )
-
-    if sec_res is not None:
+    sec_res = _gate(command, agent, data, tool_input)
+    if sec_res is None or sec_res.decision == "defer":
+        return None
+    if sec_res.decision in ("ask", "deny"):
         if sec_res.decision == "deny":
             reason = _gate_reason(
                 "actx security gate violation", sec_res.category, sec_res.reason)
@@ -379,7 +379,7 @@ def process(text, agent=None):
 
     # 2. Output compression rewrite (for safe/allowed commands)
     try:
-        rewritten = rewriter.rewrite(command)
+        rewritten = rewriter.rewrite_for_hook(command)
     except Exception:
         rewritten = None
 

@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import sys
 
 DEFAULT_CONFIG = {
@@ -109,6 +110,83 @@ def load():
     except (OSError, ValueError):
         return json.loads(json.dumps(DEFAULT_CONFIG))
     return _merge(DEFAULT_CONFIG, loaded)
+
+
+_GITHUB_COLLABORATION_MODES = frozenset({"autonomous", "disabled", "ask"})
+
+
+def _unique_config_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate config key")
+        result[key] = value
+    return result
+
+
+def _ambiguous_collaboration_key(key):
+    """Reserve alternate spellings and single typos, not the entire namespace."""
+    if key == "github_collaboration":
+        return False
+    expected = "githubcollaboration"
+    word = "".join(c for c in key.casefold() if c.isalnum())
+    if word in (expected, expected + "mode"):
+        return True
+    if abs(len(word) - len(expected)) > 1:
+        return False
+    # At the first mismatch allow one insertion, deletion, replacement or swap.
+    for index, (left, right) in enumerate(zip(word, expected)):
+        if left != right:
+            a, b = word[index:], expected[index:]
+            return (a[1:] == b or a == b[1:] or a[1:] == b[1:]
+                    or a[:2] == b[:2][::-1] and a[2:] == b[2:])
+    return True
+
+
+def github_collaboration_mode():
+    """Read only the optional collaboration setting. Invalid is distinct from absent."""
+    path = _config_path()
+    try:
+        with open(path, "r", encoding="utf-8", opener=_nonblocking_open) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return "invalid"
+            loaded = json.load(handle, object_pairs_hook=_unique_config_keys)
+    except FileNotFoundError:
+        return "autonomous" if _config_absent(path) else "invalid"
+    except (OSError, ValueError, RecursionError):
+        return "invalid"
+    if not isinstance(loaded, dict):
+        return "invalid"
+    # Leave unrelated extension keys alone. Never silently replace a
+    # misspelled collaboration directive with the permissive default.
+    if any(_ambiguous_collaboration_key(key) for key in loaded):
+        return "invalid"
+    mode = loaded.get("github_collaboration", "autonomous")
+    if isinstance(mode, str) and mode in _GITHUB_COLLABORATION_MODES:
+        return mode
+    return "invalid"
+
+
+def _nonblocking_open(path, flags):
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
+def _config_absent(path):
+    """The first missing component must really be absent, including symlink targets."""
+    candidate = path
+    while True:
+        try:
+            os.stat(candidate)
+            return candidate != path
+        except FileNotFoundError:
+            if os.path.islink(candidate):
+                return False
+        except OSError:
+            return False
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            return False
+        candidate = parent
 
 
 def save(config):

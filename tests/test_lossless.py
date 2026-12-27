@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -10,9 +11,55 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTX = os.path.join(ROOT, "actx")
 
 
+def expand_repeats(text):
+    """Read the rendered log grammar independently of the encoder."""
+    expanded = []
+    for line in text.split("\n"):
+        body = line.removesuffix("\r")
+        cr = line[len(body):]
+        marker = re.fullmatch(r"(.*)  \[×([2-9]|[1-9][0-9]+)\]", body, re.DOTALL)
+        if marker:
+            expanded.extend([marker[1] + cr] * int(marker[2]))
+        else:
+            expanded.append(body.removesuffix("  [actx literal]") + cr)
+    return "\n".join(expanded)
+
+
 class LosslessTransformTests(unittest.TestCase):
     def test_collapse_consecutive_identical(self):
-        self.assertEqual(runner._collapse_lines("a\na\na\n"), "a  [×3]\n")
+        self.assertEqual(runner._collapse_lines("same\nsame\nsame\n"), "same  [×3]\n")
+
+    def test_repeat_syntax_and_literal_escape_are_distinct(self):
+        repeated = "progress writing fixture\n" * 4
+        literal = "progress writing fixture  [×4]\n"
+        escaped = "progress writing fixture  [×4]  [actx literal]\n"
+        self.assertEqual(runner._collapse_lines(repeated), literal)
+        self.assertEqual(runner._collapse_lines(literal), escaped)
+        self.assertEqual(runner._collapse_lines(escaped), escaped.rstrip("\n") + "  [actx literal]\n")
+        for raw in (repeated, literal, escaped, literal * 3, escaped * 3):
+            with self.subTest(raw=raw):
+                self.assertEqual(expand_repeats(runner._collapse_lines(raw)), raw)
+
+    def test_collapse_round_trips_whole_stream(self):
+        lines = (
+            "long progress writing fixture\r\n" * 4
+            + "\r\n\r\n"
+            + "long progress writing fixture\r\n"
+            + "\n\n"
+            + "literal  [×12]\r\n"
+            + "literal  [actx literal]\n"
+            + "trailing non-ASCII é\ntrailing non-ASCII é"
+        )
+        shown = runner._collapse_lines(lines)
+        self.assertEqual(expand_repeats(shown), lines)
+        self.assertLess(len(shown.encode()), len(lines.encode()))
+
+    def test_collapse_skips_repeats_without_utf8_byte_savings(self):
+        for raw in ("ok\nok\n", "sixsix\nsixsix\n"):
+            with self.subTest(raw=raw):
+                self.assertEqual(runner._collapse_lines(raw), raw)
+        # Same character count as the first case, but 8 bytes including LF.
+        self.assertEqual(runner._collapse_lines("火🔥\n火🔥\n"), "火🔥  [×2]\n")
 
     def test_collapse_preserves_non_consecutive(self):
         self.assertEqual(runner._collapse_lines("a\nb\na\n"), "a\nb\na\n")
@@ -33,13 +80,14 @@ class LosslessCliTests(unittest.TestCase):
         self.work.cleanup()
 
     def test_sort_keeps_repeats(self):
-        # TK-61 C3: sort is the content class - its own bytes, repeats
-        # included (was: run_lossless collapse "a  [×2]"). The collapse
-        # itself is pinned in LosslessTransformTests.
+        # TK-61 C3: sort's content can contain the literal log grammar.
         path = os.path.join(self.work.name, "f.txt")
+        repeated = "progress fixture\n"
+        literal = "progress fixture  [×2]\n"
+        escaped = "progress fixture  [actx literal]\n"
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write("b\na\na\n")
-        env = {**os.environ, "HOME": self.home.name}
+            handle.write(literal + repeated * 2 + escaped)
+        env = {**os.environ, "HOME": self.home.name, "LC_ALL": "C"}
         p = subprocess.run(
             [ACTX, "sort", "f.txt"],
             capture_output=True,
@@ -48,7 +96,7 @@ class LosslessCliTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, "a\na\nb\n")
+        self.assertEqual(p.stdout, repeated * 2 + escaped + literal)
 
     def test_cap_boundary_keeps_every_line_inline_with_optional_recovery(self):
         home = self.home.name

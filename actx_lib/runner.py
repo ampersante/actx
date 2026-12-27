@@ -266,6 +266,8 @@ def _load_config():
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_REPEAT_COUNT = re.compile(r"  \[×(?:[2-9]|[1-9][0-9]+)\]\Z")
+_REPEAT_LITERAL = "  [actx literal]"
 
 
 def _strip_ansi(text):
@@ -274,8 +276,21 @@ def _strip_ansi(text):
     return _ANSI_RE.sub("", text)
 
 
+def _quote_repeat_literal(line):
+    if line.endswith(("]", "]\r")):
+        body = line.removesuffix("\r")
+        if body.endswith(_REPEAT_LITERAL) or _REPEAT_COUNT.search(body):
+            return body + _REPEAT_LITERAL + line[len(body):]
+    return line
+
+
 def _collapse_lines(text):
-    """Collapse consecutive identical non-empty lines losslessly."""
+    """Encode repeated log lines. A literal suffix quotes the one before it.
+
+    Only the final reserved suffix is interpreted. A repeat duplicates the
+    preceding body and any CR; the literal suffix is removed once, without
+    interpreting the revealed text. The last LF is kept independently.
+    """
     if not text:
         return text
     lines = text.split("\n")
@@ -290,12 +305,16 @@ def _collapse_lines(text):
         while j < len(lines) and lines[j] == line:
             j += 1
         count = j - i
-        if count > 1 and line not in ("", "\r"):
-            body = line.removesuffix("\r")
-            out.append("%s  [×%d]%s" % (body, count, line[len(body):]))
-        else:
-            out.extend([line] * count)
         i = j
+        # Saving bytes requires the marker to cost less than the removed
+        # lines, including their LF separators. CR is part of each line.
+        if count > 1 and line not in ("", "\r"):
+            marker = "  [×%d]" % count
+            if _text_bytes(marker) < (count - 1) * (_text_bytes(line) + 1):
+                body = line.removesuffix("\r")
+                out.append(body + marker + line[len(body):])
+                continue
+        out.extend([_quote_repeat_literal(line)] * count)
     return "\n".join(out) + ("\n" if had_trailing_newline else "")
 
 
@@ -345,9 +364,14 @@ _MACHINE_FORMATS = frozenset({
 })
 
 
-def _machine_flags(cmd):
+def _presentation_argv(cmd):
     while prefix := cli_families.run_prefix_split(cmd):
         cmd, _ = prefix
+    return cmd
+
+
+def _machine_flags(cmd):
+    cmd = _presentation_argv(cmd)
     head = cli_families.head_key(cmd[0]) if cmd else ""
     stdout = stderr = False
     args = iter(cmd[1:])
@@ -722,7 +746,8 @@ def write_tee(cmd, result, config):
 
 
 def _publish(cmd, result, safe, *, stdout=None, stderr=None, config=None,
-             forced=False, tee_policy="auto", diagnostics=(), hints=False):
+             forced=False, tee_policy="auto", diagnostics=(), hints=False,
+             quote_diagnostics=False):
     stdout = safe.stdout if stdout is None else stdout
     stderr = safe.stderr if stderr is None else stderr
     notices = []
@@ -730,13 +755,28 @@ def _publish(cmd, result, safe, *, stdout=None, stderr=None, config=None,
         _, notice = _tee_copy(cmd, result, safe, config)
         if notice:
             notices.append(notice)
-    if not safe.machine[1]:
+    if safe.withheld:
+        from actx_lib.filters import data_filter
+
         for index in safe.withheld:
-            notices.append("[actx] masking failed; %s withheld" %
-                           ("stdout", "stderr")[index])
+            message = "[actx] masking failed; %s withheld" % ("stdout", "stderr")[index]
+            if index == 0 and data_filter.is_sql(cmd):
+                message += ". For read-only SQL, try one result at a time in CSV with headers."
+            notices.append(message)
+        # A surviving machine stream must stay intact. Only replace withheld data.
+        if safe.machine[1]:
+            if 1 in safe.withheld:
+                stderr = _append_diagnostics("", notices)
+            else:
+                stdout = _append_diagnostics("", notices)
+    if not safe.machine[1]:
         if hints:
             notices.extend(_after_print(_session_hints, result) or ())
-        stderr = _append_diagnostics(stderr, [*_STATE.diagnostics, *diagnostics, *notices])
+        messages = [*_STATE.diagnostics, *diagnostics, *notices]
+        if quote_diagnostics:
+            messages = ["\n".join(map(_quote_repeat_literal, message.split("\n")))
+                        for message in messages]
+        stderr = _append_diagnostics(stderr, messages)
     _STATE.diagnostics.clear()
     _STATE.stderr_machine = safe.machine[1]
     result.actx_sensitive = safe.sensitive
@@ -788,18 +828,26 @@ def _would_cap(text, config):
     return len(lines) > max_lines or any(len(line.removesuffix("\r")) > max_chars for line in lines)
 
 
-def _lossless_view(safe, config, *, cap, transform_stderr):
+def _lossless_stdout(cmd, stdout, machine):
+    if not stdout or machine:
+        return stdout
+    argv = _presentation_argv(cmd)
+    if argv and cli_families.head_key(argv[0]) in ("ls", "gls", "find", "tree"):
+        # Both terminal escapes and log markers can be bytes in a real name.
+        return stdout
+    return _lossless_transform(stdout)
+
+
+def _lossless_view(cmd, safe, config, *, cap, transform_stderr):
     if safe.failed:
         return safe.stdout, safe.stderr, False
-    stdout = safe.stdout if safe.machine[0] else _lossless_transform(safe.stdout)
-    stderr = safe.stderr
-    if transform_stderr and not safe.machine[1]:
-        stderr = _lossless_transform(stderr)
+    stdout = _lossless_stdout(cmd, safe.stdout, safe.machine[0])
+    stderr = _lossless_transform(safe.stderr) if transform_stderr else safe.stderr
     # The tee may be evicted before the agent can read it. Keep unique lines
     # inline even after securing a complete copy.
     forced = cap and (
         (not safe.machine[0] and _would_cap(stdout, config)) or
-        (transform_stderr and not safe.machine[1] and _would_cap(stderr, config))
+        (transform_stderr and _would_cap(stderr, config))
     )
     return stdout, stderr, forced
 
@@ -808,14 +856,18 @@ def run_lossless(cmd, config, strategy="lossless", cap=True, stderr=True):
     """Strip presentation noise and collapse consecutive identical text lines."""
     result = _capture(cmd, config)
     safe = _redact_result(result)
+    transform_stderr = (
+        stderr and result.returncode == 0 and not (any(safe.machine) or safe.failed)
+    )
     out, err, forced = _lossless_view(
-        safe, config, cap=cap,
-        transform_stderr=stderr and result.returncode == 0 and not any(safe.machine),
+        cmd, safe, config, cap=cap, transform_stderr=transform_stderr,
     )
     if not stderr:
         err = ""
-    written = _publish(cmd, result, safe, stdout=out, stderr=err, config=config,
-                      forced=forced, hints=not any(safe.machine))
+    written = _publish(
+        cmd, result, safe, stdout=out, stderr=err, config=config, forced=forced,
+        hints=not any(safe.machine), quote_diagnostics=transform_stderr,
+    )
     return _record(cmd, result, strategy, written, safe=safe)
 
 
@@ -831,13 +883,14 @@ def run(cmd, config):
         if safe is None:
             return raw_fallback(result, strategy="generic")
         ok = result.returncode == 0
+        transform_stderr = ok and not (any(safe.machine) or safe.failed)
         out, err, forced = _lossless_view(
-            safe, config, cap=True, transform_stderr=ok and not any(safe.machine),
+            cmd, safe, config, cap=True, transform_stderr=transform_stderr,
         )
         if ok and out and not safe.failed and not machine_requested(cmd):
             user_out = _user_view(cmd, safe.stdout)
             if user_out != safe.stdout:
-                out = user_out if safe.machine[0] else _lossless_transform(user_out)
+                out = _lossless_stdout(cmd, user_out, safe.machine[0])
                 forced = forced or (not safe.machine[0] and _would_cap(out, config))
         diagnostics = []
         if not any(safe.machine) and not getattr(result, "actx_synthetic", False):
@@ -850,7 +903,8 @@ def run(cmd, config):
     except Exception:
         return raw_fallback(result, strategy="generic")
     written = _publish(cmd, result, safe, stdout=out, stderr=err, config=config,
-                      forced=forced, diagnostics=diagnostics, hints=True)
+                      forced=forced, diagnostics=diagnostics, hints=True,
+                      quote_diagnostics=transform_stderr)
     return _record(cmd, result, "generic", written, safe=safe)
 
 
@@ -901,11 +955,10 @@ def tee_listing(cmd, raw, shown, config):
 
 def print_lossless_stdout(cmd, result, config):
     safe = _redact_result(result)
-    stdout, stderr, forced = _lossless_view(
-        safe, config, cap=True, transform_stderr=False,
-    )
-    _publish(cmd, result, safe, stdout=stdout, stderr=stderr, config=config, forced=forced)
-    return stdout
+    # Partial Git and source-file reads still carry literal content.
+    forced = not (safe.failed or safe.machine[0]) and _would_cap(safe.stdout, config)
+    _publish(cmd, result, safe, config=config, forced=forced)
+    return safe.stdout
 
 
 def compacted_result(cmd, result, config, compact_fn, tee_policy="auto",

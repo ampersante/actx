@@ -20,6 +20,26 @@ def gemini_input(tool_name, args):
 
 
 class HookCliTests(unittest.TestCase):
+    def test_ordinary_hook_does_not_load_python_analysis(self):
+        import sys
+
+        # Measure the actual import boundary in a clean interpreter. A warm
+        # test process already has the analysis modules in sys.modules.
+        probe = r"""
+import json, sys
+from actx_lib import hook
+def check(command):
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    return hook.process(payload)["hookSpecificOutput"]["permissionDecision"]
+ordinary = check("git status")
+loaded = sorted({"ast", "typing"}.intersection(sys.modules))
+inline = check("python3 -c 'open(\"result.txt\", \"w\")'")
+print(json.dumps([ordinary, loaded, inline, "ast" in sys.modules]))
+"""
+        result = subprocess.run([sys.executable, "-S", "-c", probe], cwd=ROOT,
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), ["allow", [], "deny", True])
+
     def run_hook(self, stdin_text):
         return subprocess.run(
             [ACTX, "hook"],
@@ -71,18 +91,15 @@ class HookCliTests(unittest.TestCase):
         self.assertEqual(data["decision"], "deny")
         self.assertIn("Access to sensitive credential/file '.env' is prohibited", data["reason"])
 
-    def test_gemini_run_command_ask(self):
+    def test_gemini_run_command_force_push_blocked(self):
         payload = gemini_input("run_command", {"CommandLine": "git push --force origin demo"})
         p = self.run_hook(payload)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["decision"], "force_ask")
-        self.assertEqual(data["reason"], (
-            "actx security gate confirmation required [T6_HIGH_RISK_GIT] "
-            "'git push --force origin demo': rewrites remote git history or "
-            "refs and can affect what everyone else sees — "
-            "Force-pushing to remote git repository requires human confirmation"
-        ))
+        self.assertEqual(data["decision"], "deny")
+        self.assertIn("[T6_HIGH_RISK_GIT]", data["reason"])
+        self.assertIn("git --no-pager log --oneline refs/remotes/origin/demo...refs/heads/demo --", data["reason"])
+        self.assertNotIn("overwrite", data)
 
     def test_gemini_secret_class_bare_operand_denied(self):
         # TK-57 S1 (STEP-01): matches the Claude-schema pin above.
@@ -93,20 +110,15 @@ class HookCliTests(unittest.TestCase):
         self.assertEqual(data["decision"], "deny")
         self.assertIn("client_secret", data["reason"])
 
-    def test_gemini_git_config_alias_exec_class_asks(self):
+    def test_gemini_git_config_alias_exec_class_blocked(self):
         # TK-57 S7 (STEP-06 gate part): matches the Claude-schema pin above.
         payload = gemini_input("run_command", {"CommandLine": "git config alias.p '!id'"})
         p = self.run_hook(payload)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["decision"], "force_ask")
-        self.assertEqual(data["reason"], (
-            "actx security gate confirmation required [T6_HIGH_RISK_GIT] "
-            "'git config alias.p '\"'\"'!id'\"'\"'': rewrites remote git "
-            "history or refs and can affect what everyone else sees — "
-            "Setting git config key 'alias.p' can redirect git into "
-            "executing an arbitrary program"
-        ))
+        self.assertEqual(data["decision"], "deny")
+        self.assertIn("arbitrary program", data["reason"])
+        self.assertNotIn("alias.p", data["reason"])
 
     def test_gemini_find_exec_escaped_semicolon_denied(self):
         # TK-57 S6 (STEP-05): matches the Claude-schema pin above.
@@ -605,8 +617,10 @@ class HookAgentPolicyTests(unittest.TestCase):
 
     def test_pi_force_push_ask_becomes_deny(self):
         out = self.hook_stdout(["--agent", "pi"], FORCE_PUSH)
-        self.assertEqual(json.loads(out), gate_ask_as_deny(
-            "pi", "T6_HIGH_RISK_GIT", FORCE_PUSH_REASON))
+        response = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(response["permissionDecision"], "deny")
+        self.assertIn(FORCE_PUSH_REASON, response["permissionDecisionReason"])
+        self.assertIn("Safe alternative: git --no-pager log", response["permissionDecisionReason"])
 
     def test_opencode_verdict_table(self):
         """One row per verdict class for --agent opencode (TK-75). Deny,
@@ -845,21 +859,21 @@ class CodexPayloadPolicyTests(unittest.TestCase):
         # A codex mutator stays empty (defer) with no turn_id in the payload.
         self.assertEqual(self.hook_stdout(["--agent", "codex"], FALLBACK_MUTATOR),
                          "")
-        for command in (FORCE_PUSH, "cat .env", "git status"):
+        for command in ("cat .env", "git status"):
             with self.subTest(command=command):
                 self.assertEqual(self.hook_stdout(["--agent", "codex"], command),
                                  self.hook_stdout([], command))
 
-    def test_codex_gate_verdicts_byte_identical(self):
+    def test_codex_marker_and_explicit_policy_agree(self):
         for command in (FORCE_PUSH, "git fetch --upload-pack='touch x' .",
                         "cat .env", "git add probe.txt && sudo rm -rf /"):
             with self.subTest(command=command):
                 p = self.run_hook([], stdin_text=self.codex_payload(command))
                 self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertEqual(p.stdout, self.hook_stdout([], command))
-                self.assertIn(
+                self.assertEqual(p.stdout, self.hook_stdout(['--agent', 'codex'], command))
+                self.assertEqual(
                     json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"],
-                    ("ask", "deny"),
+                    "deny",
                 )
 
     def test_gate_runs_before_codex_mutator_deferral(self):
@@ -874,17 +888,27 @@ class CodexPayloadPolicyTests(unittest.TestCase):
                 with mock.patch.object(security_gate, "evaluate_security", return_value=verdict) as gate:
                     result = hook.process(payload)
                 gate.assert_called_once_with("git commit -m probe")
-                reason = ("actx security gate violation [T_PROBE]: probe reason"
-                          if decision == "deny" else
-                          "actx security gate confirmation required [T_PROBE] "
-                          "'git commit -m probe': runs a command class that "
-                          "the security gate asks a human to review — "
-                          "probe reason")
-                self.assertEqual(result, {"hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": decision,
-                    "permissionDecisionReason": reason,
-                }})
+                detail = result["hookSpecificOutput"]
+                self.assertEqual(detail["permissionDecision"], "deny")
+                self.assertEqual(detail["hookEventName"], "PreToolUse")
+                self.assertNotIn("updatedInput", detail)
+                self.assertIn("[T_PROBE]", detail["permissionDecisionReason"])
+                self.assertEqual("probe reason" in detail["permissionDecisionReason"], decision == "deny")
+
+    def test_confirmation_failure_stops_before_rewrite(self):
+        from actx_lib import hook
+
+        with mock.patch("actx_lib.confirmation_policy.resolve_confirmation",
+                        side_effect=RuntimeError("private input")), \
+             mock.patch("actx_lib.rewriter.rewrite_for_hook") as rewrite:
+            for agent in ("codex", "pi"):
+                answer = hook.process(self.codex_payload(FORCE_PUSH), agent)["hookSpecificOutput"]
+                self.assertEqual(answer["permissionDecision"], "deny")
+                self.assertNotIn("private input", answer["permissionDecisionReason"])
+            response = hook.process(gemini_input("run_command", {"CommandLine": FORCE_PUSH}))
+            self.assertEqual(response["decision"], "deny")
+            self.assertNotIn("private input", response["reason"])
+            rewrite.assert_not_called()
 
     def test_codex_gate_exception_defers_before_rewriter_on_benign_command(self):
         # Pins two things on a benign command: the gate failure still
@@ -896,7 +920,7 @@ class CodexPayloadPolicyTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch("actx_lib.security_gate.evaluate_security",
                         side_effect=RuntimeError("probe failure")), \
-             mock.patch("actx_lib.rewriter.rewrite") as rewrite, \
+             mock.patch("actx_lib.rewriter.rewrite_for_hook") as rewrite, \
              mock.patch("sys.stdin", io.StringIO(self.codex_payload("ls -la"))), \
              mock.patch("sys.stdout", out):
             rc = hook.main()
@@ -1007,7 +1031,7 @@ class Tk70PushPolicyTests(unittest.TestCase):
         }
         for command, reason in reasons.items():
             with self.subTest(command=command):
-                for agent in (None, "codex", "devin"):
+                for agent in (None, "devin"):
                     args = [] if agent is None else ["--agent", agent]
                     self.assertEqual(json.loads(self.hook_stdout(args, command)), {
                         "hookSpecificOutput": {
@@ -1024,18 +1048,17 @@ class Tk70PushPolicyTests(unittest.TestCase):
                     self.hook_stdout(["--agent", "opencode"], command)),
                     human_ask("T6_HIGH_RISK_GIT", command, GIT_EXPLANATION,
                               reason))
-                self.assertEqual(
-                    json.loads(self.hook_stdout(["--agent", "pi"], command)),
-                    gate_ask_as_deny("pi", "T6_HIGH_RISK_GIT", reason))
+                for client in ("codex", "pi"):
+                    reply = json.loads(self.hook_stdout(["--agent", client], command))["hookSpecificOutput"]
+                    self.assertEqual(reply["permissionDecision"], "deny")
+                    self.assertNotIn("updatedInput", reply)
+                    self.assertIn("[T6_HIGH_RISK_GIT]", reply["permissionDecisionReason"])
                 agy = self.run_hook([], stdin_text=gemini_input(
                     "run_command", {"CommandLine": command}))
-                self.assertEqual(json.loads(agy.stdout), {
-                    "decision": "force_ask",
-                    "reason": (
-                        "actx security gate confirmation required "
-                        f"[T6_HIGH_RISK_GIT] {shlex.quote(command)}: "
-                        f"{GIT_EXPLANATION} — {reason}"),
-                })
+                answer = json.loads(agy.stdout)
+                self.assertEqual(answer["decision"], "deny")
+                self.assertIn("[T6_HIGH_RISK_GIT]", answer["reason"])
+                self.assertNotIn("overwrite", answer)
 
 
 class Tk70GateErrorAskTests(unittest.TestCase):
@@ -1056,7 +1079,7 @@ class Tk70GateErrorAskTests(unittest.TestCase):
     def test_gate_runtime_error_asks_on_unprotected_push(self):
         payload = hook_input("Bash", {"command": PUSH_UNPROTECTED})
         expected = gate_error_ask("boom")
-        for args in ([], ["--agent", "codex"], ["--agent", "devin"],
+        for args in ([], ["--agent", "devin"],
                      ["--agent", "dsh"]):
             with self.subTest(args=args):
                 self.assertEqual(
@@ -1066,11 +1089,12 @@ class Tk70GateErrorAskTests(unittest.TestCase):
             json.loads(self.main_stdout(
                 ["--agent", "opencode"], payload, RuntimeError("boom"))),
             gate_error_ask("boom"))
-        self.assertEqual(
-            json.loads(self.main_stdout(
-                ["--agent", "pi"], payload, RuntimeError("boom"))),
-            gate_ask_as_deny("pi", "T6_GATE_ERROR",
-                             f"{GATE_ERROR_MESSAGE}: boom"))
+        for agent in ("pi", "codex"):
+            reply = json.loads(self.main_stdout(
+                ["--agent", agent], payload, RuntimeError("boom")))["hookSpecificOutput"]
+            self.assertEqual(reply["permissionDecision"], "deny")
+            self.assertIn("[T6_GATE_ERROR]", reply["permissionDecisionReason"])
+            self.assertNotIn("boom", reply["permissionDecisionReason"])
 
     def test_hermes_gate_error_approves_on_unprotected_push(self):
         # Hermes has its own ask shape ({"action": "approve", ...}), so the
@@ -1085,15 +1109,12 @@ class Tk70GateErrorAskTests(unittest.TestCase):
                  f"'{PUSH_UNPROTECTED}': {GATE_ERROR_EXPLANATION} "
                  f"(internal error: boom) — {GATE_ERROR_MESSAGE}: boom")})
 
-    def test_antigravity_gate_runtime_error_force_asks_on_unprotected_push(self):
+    def test_antigravity_gate_runtime_error_blocks_unprotected_push(self):
         payload = gemini_input("run_command", {"CommandLine": PUSH_UNPROTECTED})
-        self.assertEqual(
-            json.loads(self.main_stdout([], payload, RuntimeError("boom"))),
-            {"decision": "force_ask",
-             "reason": (
-                 "actx security gate confirmation required [T6_GATE_ERROR] "
-                 f"'{PUSH_UNPROTECTED}': {GATE_ERROR_EXPLANATION} "
-                 f"(internal error: boom) — {GATE_ERROR_MESSAGE}: boom")})
+        reply = json.loads(self.main_stdout([], payload, RuntimeError("boom")))
+        self.assertEqual(reply["decision"], "deny")
+        self.assertIn("[T6_GATE_ERROR]", reply["reason"])
+        self.assertNotIn("boom", reply["reason"])
 
     def test_gate_runtime_error_keeps_fail_open_on_ro_command(self):
         payload = hook_input("Bash", {"command": "ls"})
@@ -1399,8 +1420,8 @@ def gate_ask_categories():
             name = getattr(node.func, "id", None)
             if name == "SecurityDecision":
                 keywords = {kw.arg: kw.value for kw in node.keywords}
-                decision = keywords.get("decision")
-                category = keywords.get("category")
+                decision = keywords.get("decision", node.args[0] if node.args else None)
+                category = keywords.get("category", node.args[2] if len(node.args) > 2 else None)
                 if (isinstance(decision, ast.Constant)
                         and decision.value == "ask"
                         and isinstance(category, ast.Constant)):
@@ -1524,14 +1545,16 @@ class HumanAskReasonTests(unittest.TestCase):
         self.assertEqual(len(message.rsplit(" — ", 1)[1]), 120)
 
     def test_ask_as_deny_is_byte_identical_across_runs(self):
-        expected = json.dumps(gate_ask_as_deny(
-            "pi", "T6_HIGH_RISK_GIT", FORCE_PUSH_REASON)) + "\n"
+        expected = None
         for _ in range(2):
             p = subprocess.run(
                 [ACTX, "hook", "--agent", "pi"],
                 input=hook_input("Bash", {"command": FORCE_PUSH}),
                 capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
+            if expected is None:
+                expected = p.stdout
+                self.assertIn("Safe alternative: git --no-pager log", expected)
             self.assertEqual(p.stdout, expected)
 
     def test_opencode_human_ask_is_byte_identical_across_runs(self):
@@ -1548,6 +1571,62 @@ class HumanAskReasonTests(unittest.TestCase):
 
 
 class CompleteConfirmationHookTests(unittest.TestCase):
+    def test_literal_roles_keep_the_client_boundary_offline(self):
+        from actx_lib import hook
+        from tools.hook_contract_runner import fixture_profile
+        import socket
+
+        class LocalEnvironment(dict):
+            def __getitem__(self, key):
+                if key == "JEV_API":
+                    attempts.append("key")
+                return super().__getitem__(key)
+
+            def get(self, key, default=None):
+                if key == "JEV_API":
+                    attempts.append("key")
+                return super().get(key, default)
+
+        attempts = []
+        with fixture_profile("/synthetic-profile"), mock.patch.object(
+            os, "environ", LocalEnvironment(HOME="/synthetic-profile")
+        ), mock.patch.object(socket, "socket", side_effect=AssertionError("network")) as connect:
+            # Prove both probes detect access even when the caller catches errors.
+            os.getenv("JEV_API")
+            with self.assertRaises(AssertionError):
+                socket.socket()
+            self.assertEqual((attempts, connect.call_count), (["key"], 1))
+            attempts.clear()
+            connect.reset_mock()
+            for agent in ("claude", "codex", "antigravity", "pi", "opencode", "devin", "hermes", "dsh"):
+                def result(command):
+                    payload = (gemini_input("run_command", {"CommandLine": command})
+                               if agent == "antigravity" else hook_input("Bash", {"command": command}))
+                    response = hook.process(payload, agent=agent) or {}
+                    body = response.get("hookSpecificOutput", response)
+                    if response.get("reason") == hook._AGY_DEFER_REASON:
+                        return "defer"
+                    return body.get("permissionDecision", body.get("decision", "defer"))
+
+                with self.subTest(agent=agent):
+                    self.assertEqual(result("kubectl -n delete get pods"), result("kubectl -n dev get pods"))
+                    self.assertEqual(result("docker logs -f rm"), "defer")
+                    protected = {"codex": "deny", "antigravity": "deny", "pi": "deny", "hermes": "defer"}
+                    for command in (
+                        "./docker logs rm", "./kubectl -n delete get pods",
+                        "./xcodebuild -scheme clean -showBuildSettings", "./pip install --help",
+                        "./yarn why dlx", "python3 -m pip install --help",
+                        "PATH=tools; docker logs rm", "export PATH=tools; pip install --help",
+                    ):
+                        with self.subTest(command=command):
+                            self.assertEqual(result(command), protected.get(agent, "ask"))
+                    self.assertIn(result("kubectl -n delete delete pod demo"), {"ask", "deny", "block", "defer"})
+                    self.assertIn(result("printf demo | sh"), {"deny", "block"})
+                    self.assertEqual(result("echo start || bash -c 'git push --force origin main'"),
+                                     result("echo start && bash -c 'git push --force origin main'"))
+            self.assertEqual(attempts, [])
+            connect.assert_not_called()
+
     def test_long_requests_name_every_restriction_without_revealing_arguments(self):
         from actx_lib import hook
 
@@ -1560,7 +1639,7 @@ class CompleteConfirmationHookTests(unittest.TestCase):
             command = "; ".join(sequence)
             payload = hook_input("Bash", {"command": command})
             for agent, expected in (
-                (None, "ask"), ("codex", "ask"), ("opencode", "ask"), ("pi", "deny"), ("dsh", "ask"),
+                (None, "ask"), ("codex", "deny"), ("opencode", "ask"), ("pi", "deny"), ("dsh", "ask"),
             ):
                 with self.subTest(agent=agent, sequence=sequence):
                     response = hook.process(payload, agent)["hookSpecificOutput"]
@@ -1571,7 +1650,7 @@ class CompleteConfirmationHookTests(unittest.TestCase):
             self.assertEqual(hermes["action"], "approve")
             self.assert_complete_message(hermes["message"], hidden)
             gemini = hook.process(gemini_input("run_command", {"CommandLine": command}))
-            self.assertEqual(gemini["decision"], "force_ask")
+            self.assertEqual(gemini["decision"], "deny")
             self.assert_complete_message(gemini["reason"], hidden)
 
     def assert_complete_message(self, message, hidden):
@@ -1580,7 +1659,7 @@ class CompleteConfirmationHookTests(unittest.TestCase):
         self.assertIn("[T5_SUPPLY_CHAIN]", message)
         self.assertIn("build artifacts", message)
         self.assertIn("installs packages", message)
-        self.assertIn("character 1 ", message)
+        self.assertRegex(message, r"character 1(?:, argument 2)? — ")
         self.assertNotIn(hidden, message)
         self.assertNotIn("private-package-fixture", message)
 

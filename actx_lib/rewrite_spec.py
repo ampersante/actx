@@ -1489,16 +1489,15 @@ HEAD_SPECS["next"] = spec(verbs={
 # cargo (LIVE `cargo --help`, `cargo test/build/check/tree/clippy/
 # metadata/package/fmt --help`, and a LIVE compiled test binary's
 # `cargo test -- --help` in a scratch crate, 2026-09-27).
-# `--target-dir <DIR>` writes build artifacts to a user-named directory
-# (AGENTS.md security-surface class) - a pre-existing draft decision, kept
-# for parity, flagged for owner awareness rather than unilaterally removed.
+# Flags that direct build artifacts to a user-named directory, such as
+# `--target-dir`, stay under the client's permissions.
 # ---------------------------------------------------------------------
 _CARGO_ROOT_BOOL = ("-q", "--quiet", "-v", "-vv", "--verbose",
                     "--offline", "--locked", "--frozen",
                     "-V", "--version", "--list")
 _CARGO_ROOT_VALUE = {"--color": frozenset({"auto", "always", "never"}),
                      "-C": "any",
-                     "--manifest-path": "any", "--target-dir": "any",
+                     "--manifest-path": "any",
                      "--explain": "any"}
 # EXCLUDED (wave 2026-09-27, finding A - confirmed live: `cargo test
 # --config 'build.rustc-wrapper="/usr/bin/false"' --no-run` was admitted):

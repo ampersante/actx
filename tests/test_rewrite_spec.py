@@ -42,7 +42,7 @@ import unittest
 
 from tests._rewrite_spec_data_driven import iter_flag_cases
 
-from actx_lib.rewriter import rewrite
+from actx_lib.rewriter import rewrite, rewrite_for_hook
 
 
 class RewriteSpecPositiveTests(unittest.TestCase):
@@ -103,6 +103,29 @@ class RewriteSpecPositiveTests(unittest.TestCase):
         self.assert_not_rewritten("cargo fmt")
         self.assert_not_rewritten("cargo metadata")
         self.assert_not_rewritten("cargo package")
+
+    def test_tk92_cargo_explicit_artifact_directory_is_not_admitted(self):
+        for subcommand in (
+            "test", "check", "build", "clippy", "tree", "fmt --check",
+            "metadata --no-deps", "package --list",
+        ):
+            for option in ("--target-dir 'build artifacts'", "--target-dir=artifacts"):
+                for command in (f"cargo {subcommand} {option}",
+                                f"cargo +stable {option} {subcommand}"):
+                    with self.subTest(command=command):
+                        self.assertIsNone(rewrite(command))
+                        self.assertIsNone(rewrite_for_hook(command))
+
+    def test_tk92_cargo_target_selection_and_forwarded_values_still_rewrite(self):
+        for command in (
+            "cargo check --target aarch64-apple-darwin",
+            "cargo build --target=aarch64-apple-darwin",
+            "cargo +stable check --manifest-path sub/Cargo.toml",
+            "cargo test -- --skip=--target-dir",
+        ):
+            with self.subTest(command=command):
+                self.assert_rewrites(command)
+                self.assertEqual(rewrite_for_hook(command), "actx " + command)
 
     # --- go (dashdash_literals=-args, after_dashdash=forbid) ---
     def test_go_test_flags(self):

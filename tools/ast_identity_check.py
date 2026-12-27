@@ -136,6 +136,9 @@ ALLOWED_CHANGED_DEFS = {
     "_first_positional": "TK-77 (consume option values before the install verb)",
     "_check_supply_chain": "TK-77 (validate explicit sources and registries)",
     "_split_into_chunks": "TK-83 (project text from source-located operations)",
+    "_check_action_space": "TK-76 (distinguish Python writes from data and comments)",
+    "_check_swiftformat": "TK-66 (supply per-operation confirmation facts)",
+    "_check_high_risk_npm": "TK-66 (supply per-operation confirmation facts)",
 }
 
 

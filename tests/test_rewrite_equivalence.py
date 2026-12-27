@@ -45,8 +45,13 @@ class RewriteEquivalenceTests(unittest.TestCase):
         self.assertGreater(len(self.corpus), 700)
 
     def test_every_corpus_entry_matches(self):
+        # TK-90, decision Д3: this exact dependency-bearing run now defers.
+        approved_loss = "uv run --with requests pytest"
+        self.assertEqual(self.corpus[approved_loss], "actx " + approved_loss)
         mismatches = []
         for command, expected in self.corpus.items():
+            if command == approved_loss:
+                expected = None
             actual = rewrite(command)
             if actual != expected:
                 mismatches.append((command, expected, actual))

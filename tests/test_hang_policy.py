@@ -1,3 +1,4 @@
+import shlex
 import unittest
 
 from actx_lib import hang_policy
@@ -5,6 +6,55 @@ from actx_lib import hang_policy
 NEVER_WRAP = "never_wrap"
 GENEROUS = "generous"
 DEFAULT = "default"
+
+
+class NeverWrapReasonTests(unittest.TestCase):
+    def test_reasons_preserve_manual_classes(self):
+        cases = {
+            "stream": (
+                "tail -f x", "kubectl get pods -w", "kubectl get pods logs -w", "kubectl logs -f pod",
+                "docker logs -f web", "docker stats", "docker compose logs -f web",
+                "wrangler tail", "flutter logs", "gh pr checks 7 --watch",
+                "gh pr checks --watch", "gh run watch", "vercel logs --follow",
+            ),
+            "protected": (
+                "kubectl get secrets -w", "kubectl get -w configmap",
+                "redis-cli MONITOR", "redis-cli GET key", "helm get values chart",
+            ),
+            "interactive": (
+                "kubectl attach pod", "docker attach web", "docker compose attach web",
+                "flutter attach", "flutter doctor --android-licenses", "gcloud login",
+                "psql", "swift repl", "xcodebuild -list", "pytest --pdb",
+                "vitest --watch --inspect-brk", "vitest --inspect-brk --watch",
+            ),
+            "unknown": (
+                "kubectl port-forward pod 8080", "docker compose up", "flutter emulators --launch x",
+                "jest --watch", "vitest watch", "tsc --watch", "ruff check --watch .",
+                "go test -test.fuzz=FuzzX .",
+            ),
+        }
+        for reason, commands in cases.items():
+            for command in commands:
+                with self.subTest(command=command):
+                    argv = shlex.split(command)
+                    self.assertEqual(hang_policy.never_wrap_reason(argv), reason)
+                    self.assertEqual(hang_policy.classify(argv), NEVER_WRAP)
+
+    def test_wrapper_arguments_do_not_own_the_inner_reason(self):
+        argv = shlex.split("uv run --find-links=-f -- kubectl get pods")
+        self.assertIsNone(hang_policy.never_wrap_reason(argv))
+        self.assertEqual(hang_policy.classify(argv), DEFAULT)
+        argv = shlex.split("uv run --find-links logs -- /usr/bin/kubectl get secrets -w")
+        self.assertEqual(hang_policy.never_wrap_reason(argv), "protected")
+        self.assertEqual(hang_policy.classify(argv), NEVER_WRAP)
+
+    def test_tk85_keeps_legacy_default_for_unmatched_manual_spellings(self):
+        for command in (
+            "kubectl logs -f=true pod/web",
+            "docker logs --follow compose",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(hang_policy.classify(shlex.split(command)), DEFAULT)
 
 
 class TailTests(unittest.TestCase):

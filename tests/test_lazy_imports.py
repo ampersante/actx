@@ -132,7 +132,7 @@ class LazyImportTests(unittest.TestCase):
             },
         )
 
-    def test_hook_agent_paths_import_same_set(self):
+    def test_confirmation_policy_is_lazy_and_scoped_to_affected_clients(self):
         # TK-65: `--agent`/`--payload` parsing and rewriter.is_mutator add
         # no module to the hook path (git push reaches is_mutator).
         # TK-70: the push branch reads `protected_branches` through
@@ -148,12 +148,22 @@ class LazyImportTests(unittest.TestCase):
         )
         for args in (["hook", "--agent", "opencode"],
                      ["hook", "--agent", "devin"],
-                     ["hook", "--agent", "pi"],
                      ["hook", "--agent", "hermes"],
                      ["hook", "--agent", "dsh"],
                      ["hook", "--agent", "opencode", "--payload", push]):
             with self.subTest(args=args):
                 self.assertEqual(self.run_path(args, stdin_text=push), baseline)
+        for agent in ("pi", "codex"):
+            args = ["hook", "--agent", agent]
+            with self.subTest(agent=agent):
+                self.assertEqual(self.run_path(args, stdin_text=push),
+                                 baseline | {"actx_lib.confirmation_policy"})
+                self.assertEqual(self.run_path(args, stdin_text=HOOK_JSON),
+                                 baseline - {"actx_lib.config"})
+        agy = json.dumps({"toolCall": {"name": "run_command",
+                                       "args": {"CommandLine": "git push origin main"}}})
+        self.assertEqual(self.run_path(["hook"], stdin_text=agy),
+                         baseline | {"actx_lib.confirmation_policy"})
         self.assertEqual(
             self.run_path(["rewrite", "git push origin main"]),
             {"actx_lib", "actx_lib.cli", "actx_lib.cli_families",

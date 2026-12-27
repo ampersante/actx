@@ -1,8 +1,9 @@
 import io
 import json
 import os
-import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,8 +13,6 @@ from actx_lib.filters import system_filter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTX = os.path.join(ROOT, "actx")
-# ECMA-48 CSI sequences (SGR colour and the rest).
-_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 class SystemFilterTests(unittest.TestCase):
@@ -66,11 +65,37 @@ class SystemFilterTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout, "a.txt\n")
 
+    def test_listing_keeps_literal_repeat_syntax_in_filenames(self):
+        name = "progress  [×2]"
+        self._write(name, "fixture")
+        for argv, raw_argv in (
+            (["ls", "-1"], ["ls", "-1"]),
+            (["run", "ls", "-1"], ["ls", "-1"]),
+            ([shutil.which("ls"), "-1"], ["ls", "-1"]),
+            (["find", ".", "-type", "f"], ["find", ".", "-type", "f"]),
+            (["run", "find", ".", "-type", "f"], ["find", ".", "-type", "f"]),
+        ):
+            with self.subTest(argv=argv):
+                raw = self.run_raw(*raw_argv)
+                result = self.run_actx(*argv)
+                prefix = "./" if raw_argv[0] == "find" else ""
+                self.assertEqual(raw.stdout, prefix + name + "\n")
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (raw.returncode, raw.stdout, raw.stderr))
+
+    def test_literal_terminal_sequence_in_listing_is_data(self):
+        name = "literal\x1b[31mred\x1b[0m"
+        self._write(name, "fixture")
+        for argv in ((shutil.which("ls"), "-1w" if sys.platform == "darwin" else "-1"),
+                     ("find", ".", "-type", "f")):
+            raw = self.run_raw(*argv)
+            self.assertIn(name, raw.stdout)
+            result = self.run_actx("run", *argv)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (raw.returncode, raw.stdout, raw.stderr))
+
     def test_ls_flags_passthrough(self):
-        # Listing is the summary class: ANSI colour is stripped, every other
-        # byte kept. The oracle is the ANSI-stripped raw output, checked both
-        # in the inherited environment and with BSD ls colour forced (the
-        # environment-dependent failure of the old byte-equal assertion).
+        # Colour sequences are indistinguishable from bytes in real names.
         # The ".." row must not change when a concurrent test creates a temp dir.
         self.addCleanup(self.work.cleanup)
         self.work = tempfile.TemporaryDirectory(dir=self.work.name)
@@ -81,7 +106,7 @@ class SystemFilterTests(unittest.TestCase):
                 raw = self.run_raw("ls", "-la", env=env)
                 p = self.run_actx("ls", "-la", env=env)
                 self.assertEqual(p.returncode, raw.returncode)
-                self.assertEqual(p.stdout, _ANSI_RE.sub("", raw.stdout))
+                self.assertEqual(p.stdout, raw.stdout)
 
     def test_find_ls_passthrough_verbatim(self):
         self._write("a.txt", "a")

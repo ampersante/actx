@@ -10,7 +10,7 @@ $ git status        →   $ actx git status
 
 ![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB)
 ![Stdlib only](https://img.shields.io/badge/dependencies-none-brightgreen)
-![Tests](https://img.shields.io/badge/tests-1526%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-1635%20passed-brightgreen)
 
 ---
 
@@ -56,10 +56,10 @@ M (3):
 - **L7 Security Gatekeeper (`actx hook`)** — deterministic PreToolUse guard (<0.02ms latency) that intercepts dangerous commands before execution. Blocks credential exposure (`.env`, `~/.ssh/id_rsa`, AWS/GCP keys, Keychain), network exfiltration (`curl -d @.env`, `nc`/`socat`), pipe-to-interpreter obfuscation, OS destruction (`rm -rf /`), and insecure package registries. Requests human confirmation (`ask`) on destructive git operations (`git push --force`, `git reset --hard`), on dangerous push forms and pushes to a protected branch (`main`/`master` plus your `protected_branches`), and on one class of external mutations — deploys, publishes and remote-state writes (`docker push`, `helm install|upgrade`, mutating `kubectl` verbs, `terraform import`, cloud deploy/remove verbs, `gh api` mutating methods, `npm`/`uv`/`gem`/`twine` publishes, non-GET `curl`/`wget`, `make`/`npm run`/`just` deploy targets, and similar). A flag written as `--flag=value` counts as the flag being present.
 - **Auto-rewrite (observational + narrow mutators)** — observational CLI (`git` RO, `ls`/`grep`/`find`/`wc`/…, test runners, linters without write flags, `docker`/`kubectl`/`gh` RO, …) plus a narrow mutator allow-list (`git add|commit|pull|fetch`; `git push` is left alone — the hook returns no verdict on an ordinary push, so the host's own confirmation stays in force and push output is not compressed; package installs left the list and always ask for confirmation). Safety is metachar/exec/fail-open/write-flag rejects (`--fix`, `ruff format`, …), not “read-only only”. No lexer; no `python3`/`aws` auto-rewrite.
 - **Exact exit codes** — the original command's exit code is preserved, including `git status` returning `128` outside a repo and `grep` returning `1` for no matches.
-- **Diagnostics** — automatic summaries keep masked stderr, including warnings on success. Explicit selectors such as `actx run --failures` still select only the requested information.
+- **Diagnostics** — automatic summaries keep masked stderr, including warnings on success. Explicit selectors such as `actx run --failures` still select only the requested information. If masking fails on structured data, actx withholds the affected stream and reports the loss on stderr. If stderr still carries structured data, the warning replaces the withheld stdout instead. In this case a parser can receive plain text in place of a table or JSON. The original exit code is preserved.
 - **Lossless filenames** — `git status`, `ls`, and `find` compress the format, not the names.
 - **Optional recovery copies** — eligible calls can save their masked streams as JSON under `~/.local/share/actx/tee`. A rotating copy can expire, so automatic size limits keep unique data inline.
-- **Fail-open everywhere** — hooks, adapters, and filters never throw into the agent on an error (the OpenCode plugin's deliberate throw on a security-gate deny is OpenCode's only way to block a command); on any error they pass the command through unchanged and the output through with secret values masked (if masking itself fails, lines that may carry a secret are withheld and a marker line says how many). Point-wise exception (TK-70): if the gate itself fails on an already-parsed irreversible command, the hook returns `ask` (category `T6_GATE_ERROR`; OpenCode asks through its permission prompt, pi `deny`, Antigravity `force_ask`) instead of passing it through; malformed input without a command and a host timeout/kill stay fail-open. The Hermes hook entry is registered with `fail_closed: true` (an owner decision): a missing or broken actx blocks the tool call instead of letting it through (see ³).
+- **Hook failures** normally leave the command with the host. A gate failure on an irreversible command requires confirmation (`T6_GATE_ERROR`). Codex, pi and Antigravity block it. OpenCode uses its permission prompt and can throw to block. Malformed input without a command and a host timeout can leave a command unchecked. Hermes registers `fail_closed: true` (see ³). The output safeguards and their limits are described under recovery below.
 - **Escape hatch** — `ACTX_BYPASS=1` or a `bypass_commands` entry runs the matching command unfiltered (byte-for-byte except masked secret values), preserving the exit code.
 - **Stdlib only** — Python 3.14 standard library. No pip, no brew, no network, no telemetry.
 - **Multi-agent** — deterministic hooks and plugins for Claude Code, Codex, Gemini/Antigravity, GitHub Copilot CLI, ZCode, OpenCode, Devin CLI, pi, and Hermes Agent; deterministic security gate for dsh (the dsh platform cannot rewrite tool arguments); rule-based instructions for Grok, Cline, Windsurf, and Cursor.
@@ -96,8 +96,8 @@ After installation, restart the agent.
 ### Via curl (release tarball)
 
 ```bash
-curl -fsSL https://github.com/ampersante/actx/archive/refs/tags/v2.21.0.tar.gz | tar xz
-cd actx-2.21.0
+curl -fsSL https://github.com/ampersante/actx/archive/refs/tags/v2.22.0.tar.gz | tar xz
+cd actx-2.22.0
 bash install.sh
 ```
 
@@ -241,9 +241,13 @@ Known limitations on the Antigravity (gemini) schema: no `additionalContext`
 field (agents rely on the Tier-2 block only), and no true "defer" verdict —
 `decision` is required, so commands with no actx verdict and no rewrite return
 `ask` (the documented defer primitive; it prompts but honors the "Always Allow"
-cache). Under `--dangerously-skip-permissions` Antigravity still honours a hook
-`deny`, but it auto-approves `ask` and `force_ask`, so a gate confirmation
-(e.g. `git push --force`) runs without a prompt.
+cache). This handoff can run automatically under skip-permissions.
+
+Codex, pi and Antigravity can receive a request that needs a human decision without a reliable way to verify one. In that case actx blocks the whole command, reports the outstanding reasons and suggests a checked alternative when available. A proven exception hands the original command back to the host with its own permissions. Examples include a plain GitHub comment and `sqlite3 -readonly demo.db .schema`. A new package still needs approval. An exact locked install such as `npm ci` can qualify on Codex and pi only when the hook can verify the working directory, installed tool and project inputs. Antigravity retains the installation restriction. For Yarn `install --immutable`, actx checks for a direct Yarn 2–4 CLI distribution. An unidentified launcher or a missing working directory leaves the request protected.
+
+Ordinary `uv run pytest` and `cargo test` remain eligible for compression. Adding a dependency with `uv run --with`, `--with-editable` or `--with-requirements` requires approval. The hook also checks the command inside the wrapper. With an explicit Cargo `--target-dir`, the hook leaves the output directory decision to the client's permissions after checking the command for other risks.
+
+For ordinary live streams such as `docker logs -f demo` and `kubectl get pods --watch`, the hook leaves execution and cancellation to the client. Explicit actx calls still return 125 for commands classified as unsuitable for capture. In compact logs, `  [×N]` represents N consecutive lines. A literal marker or literal escape at the end of a line gains one `  [actx literal]` suffix. Read that line literally after removing the last suffix.
 
 | Agent | Mechanism | Install | Auto-rewrite |
 |---|---|---|---|
@@ -268,8 +272,8 @@ cache). Under `--dangerously-skip-permissions` Antigravity still honours a hook
 
 - **OpenCode** checks its own `permission` rules against the command *after* the plugin has rewritten it. So the git mutators (`git add|commit|pull|fetch`) are left unrewritten, and your rules such as `shell:git commit*` still match them. On OpenCode ≥ 2.3 a gate `ask` (e.g. `git push --force`) becomes a real permission prompt carrying the actx reason — the plugin records the verdict by tool-call id in `execute.before` and raises it in `ctx.permission.hook("evaluate")`; `session.permissions: "prompt"` (the default) must stay on. A shell call that reaches the permission hook without a record is asked (`actx verdict missing`), never run silently. On OpenCode 2.0–2.2 there is no permission channel: a gate `ask` falls back to the deny throw. Not covered: user-typed `!cmd`, the `execute` tool (code-mode bridge for catalog/MCP tools), MCP tools.
 - **Devin** also checks its rules after the hook. `git add`/`commit`/`pull`/`fetch` are allowed without being rewritten, so a matching `deny` rule of yours still wins. A gate `ask` prompts; `devin -p` rejects it. An ordinary `git push` gets no answer, so Devin's own confirmation prompt applies (`devin -p` rejects it). Mutator forms actx cannot rewrite (`git -C dir push`) also get Devin's default prompt, which `-p` rejects. `~/.config/devin/config.json` (or `$XDG_CONFIG_HOME/devin/config.json`) is merged in place and keeps mode 0600; if it contains comments or an unexpected shape, `actx init` leaves it untouched, exits 1 and prints the entry to add by hand.
-- **pi** never asks the human: a gate `ask` becomes a deny with the reason `actx security gate (pi: no confirmation channel) …`, so the agent sees why and continues. An ordinary `git push` gets no answer from actx and runs unmodified (pi has no confirmation system). The extension goes to `$PI_CODING_AGENT_DIR/extensions/actx.ts` (default `~/.pi/agent/extensions/actx.ts`). Not covered: user-typed `!cmd`.
-- **`git push` on every harness (TK-70).** An ordinary push — destination not protected, no `--mirror`/`--tags`/`--follow-tags`/`--all`/`--branches`/`--prune`/`--delete`/`-d`/`:dst` refspec and no wildcard refspec — gets no verdict from actx: empty output on Claude Code, Codex, ZCode, OpenCode, Devin, pi, Hermes and dsh, and a fallthrough `ask` on Antigravity (the owner's alias adds the skip-permissions flag, so it auto-approves — a known limit until TK-66). Push output is not compressed on any host: a live probe showed no guarantee that an `updatedInput` without a verdict keeps the host's confirmation window. Dangerous push forms and a destination in `main`/`master` (or your `protected_branches`) ask.
+- **pi** blocks unresolved confirmations and reports the reason. An ordinary `git push` gets no answer from actx and runs unmodified (pi has no confirmation system). The extension goes to `$PI_CODING_AGENT_DIR/extensions/actx.ts` (default `~/.pi/agent/extensions/actx.ts`). Not covered: user-typed `!cmd`.
+- **`git push` on every harness (TK-70).** An ordinary push — destination not protected, no `--mirror`/`--tags`/`--follow-tags`/`--all`/`--branches`/`--prune`/`--delete`/`-d`/`:dst` refspec and no wildcard refspec — gets no verdict from actx: empty output on Claude Code, Codex, ZCode, OpenCode, Devin, pi, Hermes and dsh, and a fallthrough `ask` on Antigravity (the host can auto-approve this handoff). Push output is not compressed on any host: a live probe showed no guarantee that an `updatedInput` without a verdict keeps the host's confirmation window. Dangerous push forms and a destination in `main`/`master` (or your `protected_branches`) require confirmation and are blocked on Codex, pi and Antigravity.
 - In OpenCode and Devin, a rule of yours on an observational command (e.g. `git log*`) no longer matches once actx rewrites it to `actx git log …`.
 - Devin with the Tier-2 rules file only (no hook): `devin -p` rejects a rewritten `actx git status` as "requires confirmation"; add an allow rule for `actx *`. Since actx 2.13.0 Devin is wired as a Tier-1 hook instead.
 
@@ -311,9 +315,10 @@ Created automatically on first run at `~/.config/actx/config.json`:
 
 - `tee.mode`: `failures` (default), `always`, or `never`.
 - `bypass_commands`: list of command names (first token) that run unfiltered, e.g. `["git"]`. Environment variable `ACTX_BYPASS=1` bypasses filtering for the current call only.
-- `protected_branches`: extra branches a `git push` must ask about; always includes `main` and `master` (the list only adds). A missing key, a non-list value or a read error falls back to `["main", "master"]`.
+- `protected_branches`: extra branches a `git push` must protect; always includes `main` and `master` (the list only adds). A missing key, a non-list value or a read error falls back to `["main", "master"]`.
+- `github_collaboration` applies to `gh issue` and `gh pr` create, comment, edit and close in Codex, pi and Antigravity. The default `autonomous` can defer simple creation or a new comment to the host. For a PR, supply an explicit existing head to avoid an implicit push. Replacing text, closing, file input and ambiguous options stay protected. `ask` requires verified confirmation and `disabled` blocks these operations. An invalid setting grants no exception. An alternate spelling or single typo in this key is treated as ambiguous. Other extension keys are preserved.
 - A size limit can trigger a recovery copy. Each copy needs both complete masked streams within 10 MiB each. A failed or oversized copy leaves the safe output inline.
-- Recovery files use unique names in the tee directory. Only the most recent 100 are retained. Content routes skip tee. If masking fails on a machine-readable stream, actx withholds the unsafe stream and avoids an incomplete copy. A diagnostic can only be sent when stderr is available for text.
+- Recovery files use unique names in the tee directory. Only the most recent 100 are retained. Content routes skip tee. If masking fails on a machine-readable stream, actx withholds the unsafe stream and skips the incomplete copy. For a read-only SQL query with ambiguous column boundaries, request one result per invocation in CSV with headers (for example, `psql --csv` instead of `psql -A`). actx never retries the command automatically. A write may already have succeeded.
 
 ## Analytics
 
@@ -352,7 +357,7 @@ Failed cloud-CLI calls print an advisory stderr hint (auth: run login manually; 
 
 ## Safety
 
-- **Deterministic L7 Security Gatekeeper**: Intercepts shell commands in PreToolUse hooks before execution. Blocks credential access (`.env`, `~/.ssh/id_rsa`, AWS/GCP keys, Keychain), network exfiltration, pipe-to-interpreter, OS mutation (`rm -rf /`), and insecure package registries. Prompts for human confirmation (`ask`) on destructive git commands.
+- **Deterministic L7 Security Gatekeeper**: Intercepts shell commands in PreToolUse hooks before execution. Blocks credential access (`.env`, `~/.ssh/id_rsa`, AWS/GCP keys, Keychain), network exfiltration, pipe-to-interpreter, OS mutation (`rm -rf /`), and insecure package registries. Requires confirmation on destructive git commands.
 - No `shell=True`, `os.system`, `eval`, or `exec` anywhere — every subprocess is an exec-array.
 - Auto-rewrite follows the allow-list; the rewriter rejects shell metacharacters, pipes, redirects, command substitution, and write flags (`--fix`, `format`, …).
 - No project configs are read; adapters write only to global user files.

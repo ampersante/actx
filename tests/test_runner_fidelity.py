@@ -27,6 +27,7 @@ from actx_lib.filters import (
     test_runner_filter,
     tree_filter,
 )
+from tests.test_lossless import expand_repeats
 
 MASK = "‹masked›"
 
@@ -160,6 +161,28 @@ class RunContentTests(_Base):
 
 
 class RunLosslessTests(_Base):
+    def test_raw_fallback_preserves_captured_machine_stdout_when_stderr_masking_fails(self):
+        cmd = ["sqlite3", "-header", "-csv", ":memory:", "SELECT 'sample' AS password"]
+        stdout = b"password\r\nsample\r\n"
+        stderr = b'{"password":"other-sample"}\r\n{"detail":"kept"}\r\n'
+        mask = runner._mask_bytes
+
+        def fail_on_stderr(text, **kwargs):
+            if text == stderr.decode():
+                raise ValueError("injected stderr masking failure")
+            return mask(text, **kwargs)
+
+        for code in (0, 7):
+            with self.subTest(code=code), \
+                 mock.patch.object(runner, "_mask_bytes", side_effect=fail_on_stderr):
+                captured = subprocess.CompletedProcess(cmd, code, stdout, stderr)
+                outcome = self.run_mocked(None, runner.raw_fallback, captured)
+                self.spawn.assert_not_called()
+                self.assertEqual(outcome, (
+                    code, "password\r\n***\r\n", "[actx] masking failed; stderr withheld\n",
+                ))
+                self.assertEqual(self.tee_files(), [])
+
     def test_exec_failure_maps_like_a_shell(self):
         # tee.mode=failures is on: the exec failure is actx's own message,
         # nothing to recover, so no tee file either.
@@ -186,8 +209,8 @@ class RunLosslessTests(_Base):
         self.assertEqual(err, "/no/such/bin: Permission denied\n")
 
     def test_log_form_uncapped_collapsed_ansi_stripped_masked(self):
-        raw = synthetic_text() + "password=hunter2\n"
-        stderr = "e\ne\n\x1b[1mbold\x1b[0m\n"
+        raw = synthetic_text() + "literal  [×3]\r\npassword=hunter2\n"
+        stderr = "e\ne\n\x1b[1mbold\x1b[0m\nerror  [actx literal]"
         rc, out, err = self.run_mocked(
             subprocess.CompletedProcess(["docker", "logs", "web"], 0, raw, stderr),
             runner.run_lossless, ["docker", "logs", "web"], self.config,
@@ -196,9 +219,12 @@ class RunLosslessTests(_Base):
         self.assertEqual(rc, 0)
         expected = raw.replace("same\nsame\nsame\n", "same  [×3]\n")
         expected = expected.replace("\x1b[31mred\x1b[0m", "red")
+        expected = expected.replace("literal  [×3]", "literal  [×3]  [actx literal]")
         expected = expected.replace("hunter2", MASK)
         self.assertEqual(out, expected)
-        self.assertEqual(err, "e  [×2]\nbold\n")
+        self.assertEqual(err, "e\ne\nbold\nerror  [actx literal]  [actx literal]")
+        self.assertEqual(expand_repeats(out), redaction.redact_text(runner._strip_ansi(raw)))
+        self.assertEqual(expand_repeats(err), runner._strip_ansi(stderr))
         self.assertEqual(self.tee_files(), [])
 
     def test_line_cap_keeps_unique_data_inline_and_in_complete_tee(self):
@@ -283,6 +309,20 @@ class RunLosslessTests(_Base):
         self.assertEqual((rc, out), (0, "a\n"))
         self.assertEqual(err.count("[actx] tee write failed"), 1)
 
+    def test_log_recovery_notice_keeps_literal_suffixes(self):
+        tee_dir = os.path.join(self.home, "first\nfixture  [×2]\nlast")
+        self.config["tee"] = {"enabled": True, "mode": "always", "dir": tee_dir}
+        cmd = ["docker", "logs", "web"]
+        diagnostic = "log diagnostic fixture\n" * 3
+        rc, _, err = self.run_mocked(
+            subprocess.CompletedProcess(cmd, 0, "ok\n", diagnostic),
+            runner.run_lossless, cmd, self.config,
+        )
+        self.assertEqual(rc, 0)
+        filename, = os.listdir(tee_dir)
+        link = "[full output: %s]\n" % os.path.join(tee_dir, filename)
+        self.assertEqual(expand_repeats(err), diagnostic + link)
+
     def test_write_tee_never_prints_none(self):
         result = subprocess.CompletedProcess(["x"], 1, "o\n", "e\n")
         with mock.patch("actx_lib.runner._write_tee", return_value=None):
@@ -294,13 +334,13 @@ class RunLosslessTests(_Base):
 
 class RunGenericTests(_Base):
     def test_failing_exit_prints_stdout_in_lossless_form(self):
-        stdout = "\x1b[32mok\x1b[0m\nok\npassword=hunter2\n"
+        stdout = "\x1b[32mstep completed\x1b[0m\nstep completed\npassword=hunter2\n"
         rc, out, err = self.run_mocked(
             subprocess.CompletedProcess(["tool", "get"], 2, stdout, "boom\n"),
             runner.run, ["tool", "get"], self.config,
         )
         self.assertEqual(rc, 2)
-        self.assertEqual(out, "ok  [×2]\npassword=%s\n" % MASK)
+        self.assertEqual(out, "step completed  [×2]\npassword=%s\n" % MASK)
         self.assertEqual(err, "boom\n[exit: 2]\n")
         self.assertEqual(self.tee_files(), [])
 
@@ -383,20 +423,22 @@ class StdoutSurvivesNonZeroExitTests(_Base):
         self.assertEqual(err, "find: ./x: Permission denied\n")
 
     def test_git_failure_shows_stdout(self):
+        partial = "abc1234 subject  [×2]\n"
         rc, out, err = self.execute_mocked(
             subprocess.CompletedProcess(
-                ["git", "log"], 128, "abc1234 msg\n", "fatal: bad\n"
+                ["git", "log"], 128, partial, "fatal: bad\n"
             ),
             git_filter.run, ["log"], self.config,
         )
-        self.assertEqual((rc, out, err), (128, "abc1234 msg\n", "fatal: bad\n"))
+        self.assertEqual((rc, out, err), (128, partial, "fatal: bad\n"))
 
     def test_read_failure_shows_stdout(self):
+        partial = "# partial source line  [actx literal]\n"
         rc, out, err = self.execute_mocked(
-            subprocess.CompletedProcess(["cat", "f.py"], 1, "partial\n", "err\n"),
+            subprocess.CompletedProcess(["cat", "f.py"], 1, partial, "err\n"),
             read_filter.run, ["f.py", "--level", "minimal"], self.config,
         )
-        self.assertEqual((rc, out, err), (1, "partial\n", "err\n"))
+        self.assertEqual((rc, out, err), (1, partial, "err\n"))
 
     def test_smart_failure_shows_stdout(self):
         rc, out, err = self.execute_mocked(

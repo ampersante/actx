@@ -6,10 +6,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
+from itertools import product
+from pathlib import Path
 from unittest import mock
 
 from actx_lib import cli, redaction, runner, tracking
+
+SQL_WARNING = (b"[actx] masking failed; stdout withheld. "
+               b"For read-only SQL, try one result at a time in CSV with headers.\n")
+STDERR_WARNING = b"[actx] masking failed; stderr withheld\n"
 
 CONFIG = {
     "tee": {"enabled": False, "mode": "failures", "dir": "~/.local/share/actx/tee"},
@@ -394,8 +400,9 @@ class MachineOutputTests(unittest.TestCase):
                 self.assertEqual(err, b"diagnostic\r\n[actx] masking failed; stdout withheld\n")
                 good = data.replace(b"fixture", b"")
                 out, err = self.dispatch(argv, good, data)
-                # A data-bearing stderr has no independent diagnostics stream.
-                self.assertEqual((out, err), (good, b""))
+                self.assertEqual((out, err), (good, STDERR_WARNING))
+                out, err = self.dispatch(argv, data, good)
+                self.assertEqual((out, err), (b"[actx] masking failed; stdout withheld\n", good))
                 tee.assert_not_called()
 
     def test_damaged_machine_output_skips_summary_and_line_normalization(self):
@@ -412,6 +419,199 @@ class MachineOutputTests(unittest.TestCase):
             out, err = self.dispatch(argv, data, b"")
         self.assertEqual((out, err), (b"", b"[actx] masking failed; stdout withheld\n"))
         self.assertFalse(os.path.exists(self.tee_dir))
+
+    def test_ambiguous_psql_result_is_distinct_from_empty_stdout(self):
+        header = b"item|password|quantity\n"
+        footer = b"(1 row)\n"
+        ambiguous = header + b"blue|green|sql-fixture-value|7\n" + footer
+        query = "SELECT 'blue|green' AS item, 'sql-fixture-value' AS password, 7 AS quantity"
+        argv = ["psql", "-A", "-c", query]
+        for code in (0, 7):
+            for machine_stderr in (b'{"detail":"kept"}\n', b"42\n"):
+                with self.subTest(code=code, stderr=machine_stderr):
+                    with mock.patch.object(runner, "_write_tee", wraps=runner._write_tee) as tee:
+                        withheld = self.dispatch(argv, ambiguous, machine_stderr, code)
+                        tee.assert_not_called()
+                    self.assertEqual(withheld, (SQL_WARNING, machine_stderr))
+                    self.assertEqual(self.dispatch(argv, b"", machine_stderr, code),
+                                     (b"", machine_stderr))
+
+        self.assertEqual(self.dispatch(argv, ambiguous, b"command note\n", 0),
+                         (b"", b"command note\n" + SQL_WARNING))
+        clean = header + b"blue|sql-fixture-value|7\n" + footer
+        clean_argv = [*argv[:-1], query.replace("blue|green", "blue")]
+        self.assertEqual(self.dispatch(clean_argv, clean, b"42\n", 0),
+                         (header + b"blue|***|7\n" + footer, b"42\n"))
+        csv_data = b'item|password|quantity\n"blue|green"|sql-fixture-value|7\n'
+        self.assertEqual(self.dispatch(["psql", "--csv", "-P", "csv_fieldsep=|", "-c", query],
+                                       csv_data, b"42\n", 0),
+                         (b'item|password|quantity\n"blue|green"|***|7\n', b"42\n"))
+
+        self.config["tee"]["enabled"] = False
+        synthetic_stderr = '{"password":"synthetic-value"}\n'
+        mask = redaction._mask
+
+        def fail_on_stderr(text, **kwargs):
+            if text == synthetic_stderr:
+                raise ValueError("injected stderr masking failure")
+            return mask(text, **kwargs)
+
+        for code in (0, 7):
+            with self.subTest(code=code, both_streams=True):
+                with mock.patch.object(redaction, "_mask", side_effect=fail_on_stderr):
+                    withheld = self.dispatch(argv, ambiguous, synthetic_stderr.encode(), code)
+                self.assertEqual(withheld, (b"", SQL_WARNING + STDERR_WARNING))
+                self.assertEqual(self.dispatch(argv, b"", b"", code), (b"", b""))
+
+    def test_psql_csv_warning_suggests_recoverable_single_results(self):
+        first = ["-c", "SELECT 7 AS n, 10 AS password"]
+        second = ["-c", "SELECT 8 AS n, 20 AS password"]
+        one, two = b"n,password\n7,10\n", b"n,password\n8,20\n"
+        for prefix in ([], ["run"]):
+            with self.subTest(prefix=prefix):
+                argv = [*prefix, "psql", "--csv"]
+                self.assertEqual(self.dispatch(argv + first + second, one + two, b"42\n", 0),
+                                 (SQL_WARNING, b"42\n"))
+                self.assertEqual(self.dispatch(argv + first, one, b"42\n", 0),
+                                 (b"n,password\n7,***\n", b"42\n"))
+                self.assertEqual(self.dispatch(argv + second, two, b"42\n", 0),
+                                 (b"n,password\n8,***\n", b"42\n"))
+
+    def test_withheld_psql_result_reaches_cli_once_without_retry(self):
+        home = Path(self.home)
+        actx = Path(__file__).resolve().parents[1] / "actx"
+        psql = home / "psql"
+        psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "with open('calls', 'a') as log: log.write('called\\n')\n"
+            "print('item|password|quantity\\nblue|green|sql-fixture-value|7')\n"
+            "print('42', file=sys.stderr)\n"
+            "sys.exit(7)\n", encoding="utf-8",
+        )
+        psql.chmod(0o700)
+        env = dict(os.environ, PATH=self.home + os.pathsep + os.environ["PATH"])
+        for prefix in ([], ["--raw"], ["run", "--errors"]):
+            with self.subTest(prefix=prefix):
+                result = subprocess.run(
+                    [sys.executable, actx, *prefix, "psql", "-A", "-c", "SELECT * FROM items"],
+                    cwd=home, env=env, capture_output=True,
+                )
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (7, SQL_WARNING, b"42\n"))
+        self.assertEqual((home / "calls").read_text(), "called\n" * 3)
+
+
+class SqlAndJsonDeliveryTests(unittest.TestCase):
+    QUERY = "SELECT 'kept  [×2]' AS item, 'sql-fixture-value' AS password, 7 AS quantity"
+    SQL = "item,password,quantity\r\nkept  [×2],sql-fixture-value,7\r\n"
+    JSON = '{"detail":"kept  [×3]","password":"json-fixture-value"}\r\n'
+    NDJSON = JSON + '{"detail":"second record","count":2}\r\n'
+    FAILURES = ((), ("stdout",), ("stderr",), ("stdout", "stderr"))
+
+    def run_fixture(self, code, writable, raw_err, failure, *, machine_stderr):
+        with tempfile.TemporaryDirectory() as path:
+            home = Path(path)
+            tee_dir = home / "tee"
+            if not writable:
+                blocker = home / "blocker"
+                blocker.touch()
+                tee_dir = blocker / "tee"
+            config_path = home / ".config" / "actx" / "config.json"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(json.dumps({
+                "tee": {"enabled": True, "mode": "always", "dir": str(tee_dir)},
+                "tracking": {"enabled": True},
+            }), encoding="utf-8")
+
+            # Execute the SELECT against a real transient SQLite connection.
+            # The shim supplies deterministic sqlite3 CSV framing and stderr.
+            shim = home / "sqlite3"
+            shim.write_text(
+                "#!/usr/bin/env python3\n"
+                "import csv, sqlite3, sys\n"
+                "from contextlib import closing\n"
+                "with closing(sqlite3.connect(':memory:')) as db:\n"
+                "    cursor = db.execute(sys.argv[-1])\n"
+                "    output = csv.writer(sys.stdout)\n"
+                "    output.writerow(column[0] for column in cursor.description)\n"
+                "    output.writerows(cursor)\n"
+                "sys.stderr.buffer.write(%r)\n"
+                "sys.exit(%r)\n" % (raw_err.encode(), code),
+                encoding="utf-8",
+            )
+            shim.chmod(0o700)
+            env = {"HOME": path, "PATH": path + os.pathsep + os.environ["PATH"], "ACTX_TRACKING": "1"}
+            mask = runner._mask_bytes
+            fail_on = {text for stream, text in (("stdout", self.SQL), ("stderr", raw_err))
+                       if stream in failure}
+
+            def mask_one(text, **kwargs):
+                if text in fail_on:
+                    raise ValueError("injected masking failure")
+                return mask(text, **kwargs)
+
+            with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as out, \
+                 io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as err, \
+                 redirect_stdout(out), redirect_stderr(err), \
+                 mock.patch.dict(os.environ, env), \
+                 mock.patch.object(tracking, "_ENABLED", tracking._ENABLED), \
+                 mock.patch.object(tracking, "_RETENTION_DAYS", tracking._RETENTION_DAYS), \
+                 mock.patch.object(runner, "_spawn", wraps=runner._spawn) as spawn, \
+                 mock.patch.object(runner, "_mask_bytes", side_effect=mask_one), \
+                 mock.patch.object(runner, "_write_tee", wraps=runner._write_tee) as tee:
+                result = cli.main(["actx", "sqlite3", "-header", "-csv", ":memory:", self.QUERY])
+                stdout, stderr = out.buffer.getvalue(), err.buffer.getvalue()
+            self.assertEqual(result, code)
+            spawn.assert_called_once()
+            self.assertEqual(tee.call_count, int(not failure))
+
+            sql = self.SQL.replace("sql-fixture-value", "***").encode()
+            safe_err = raw_err.replace("json-fixture-value", redaction.MASK).encode()
+            expected_out, expected_err = {
+                (): (sql, safe_err),
+                ("stdout",): ((SQL_WARNING, safe_err) if machine_stderr
+                              else (b"", safe_err + SQL_WARNING)),
+                ("stderr",): (sql, STDERR_WARNING),
+                ("stdout", "stderr"): (b"", SQL_WARNING + STDERR_WARNING),
+            }[failure]
+            self.assertEqual(stdout, expected_out)
+            if not machine_stderr and writable and not failure:
+                copy, = tee_dir.iterdir()
+                expected_err += f"[full output: {copy}]\n".encode()
+            if not machine_stderr and not writable and not failure:
+                self.assertTrue(stderr.startswith(expected_err + b"[actx] tee write failed:"))
+                self.assertEqual(stderr.count(b"[actx] tee write failed:"), 1)
+            else:
+                self.assertEqual(stderr, expected_err)
+
+            if writable and not failure:
+                copy, = tee_dir.iterdir()
+                record = json.loads(copy.read_bytes())
+                self.assertEqual((record["stdout"], record["stderr"], record["exit_code"]),
+                                 (sql.decode(), safe_err.decode(), code))
+            else:
+                self.assertFalse(tee_dir.exists())
+
+            with closing(sqlite3.connect(home / ".local" / "share" / "actx" / "history.db")) as db:
+                rows = db.execute(
+                    "SELECT bytes_before, bytes_after, exit_code, command_text FROM calls"
+                ).fetchall()
+            self.assertEqual(rows, [(
+                len(self.SQL.encode()) + len(raw_err.encode()), len(stdout) + len(stderr), code, "",
+            )])
+
+    def test_sql_and_machine_stderr_through_dispatch_and_tracking(self):
+        for raw_err, code, writable, failure in product(
+                (self.JSON, self.NDJSON), (0, 7), (True, False), self.FAILURES):
+            with self.subTest(raw_err=raw_err, code=code, writable=writable, failure=failure):
+                self.run_fixture(code, writable, raw_err, failure, machine_stderr=True)
+
+    def test_sql_mask_failure_can_report_once_per_stream_on_text_stderr(self):
+        for code, writable, failure in product((0, 7), (True, False), self.FAILURES):
+            with self.subTest(code=code, writable=writable, failure=failure):
+                self.run_fixture(code, writable, "command diagnostic\r\n", failure,
+                                 machine_stderr=False)
 
 
 if __name__ == "__main__":

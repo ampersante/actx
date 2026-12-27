@@ -45,13 +45,17 @@ function runActx(payload: string): Promise<string | null> {
 }
 
 export default function (pi: any) {
-  pi.on("tool_call", async (event: any) => {
+  pi.on("tool_call", async (event: any, ctx: any) => {
     try {
       if (event?.toolName !== "bash") return undefined;
       const input = event.input;
       const cmd = input && typeof input.command === "string" ? input.command : "";
       if (!cmd) return undefined;
-      const out = await runActx(JSON.stringify({ tool_name: "bash", tool_input: { command: cmd } }));
+      const out = await runActx(JSON.stringify({
+        tool_name: "bash",
+        cwd: ctx?.cwd,
+        tool_input: { command: cmd, cwd: input.cwd, workdir: input.workdir },
+      }));
       if (!out || !out.trim()) return undefined;
       const res = JSON.parse(out)?.hookSpecificOutput;
       const decision = res?.permissionDecision;

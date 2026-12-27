@@ -85,9 +85,12 @@ class FamilyDataTests(unittest.TestCase):
 
     def test_schema_shape(self):
         for head, spec in cli_families.FAMILIES.items():
-            for key in ("global_flags", "ro_verbs", "ask_specs", "stream_specs"):
+            for key in ("global_flags", "ro_verbs", "ask_specs"):
                 self.assertIn(key, spec, "%s missing %s" % (head, key))
                 self.assertIsInstance(spec[key], tuple)
+            self.assertIsInstance(spec["stream_specs"], dict)
+            self.assertLessEqual(set(spec["stream_specs"].values()),
+                                 {"stream", "protected", "interactive", "unknown"})
             for flag in spec["global_flags"]:
                 self.assertTrue(flag.startswith("-"), (head, flag))
             # value_flags is optional (TK-40); when declared it must be a
@@ -667,6 +670,64 @@ class RunPrefixSplitTests(unittest.TestCase):
         self.assertIn(".env", consumed)
         self.assertIn("--env-file", consumed)
 
+    def test_tk90_uv_dependency_positions_follow_option_roles(self):
+        for argv, positions, consumed_count in (
+            (["uv", "run", "--with", "demo", "pytest"], [2], 4),
+            (["uv", "run", "--with=", "pytest"], [2], 3),
+            (["uv", "run", "--with-editable", "", "pytest"], [2], 4),
+            (["uv", "run", "--with-requirements=fixture.txt", "--", "pytest"], [2], 4),
+            (["uv", "run", "--env-file", "--with", "pytest"], [], 4),
+            (["uv", "run", "--env-file=--with", "pytest"], [], 3),
+            (["uv", "run", "pytest", "--with=demo"], [], 2),
+            (["uv", "run", "--", "pytest", "--with=demo"], [], 3),
+            (["uv", "run", "--with=demo", "--help", "pytest"], [], 4),
+            (["xcrun", "--sdk", "--with", "simctl", "list"], [], 3),
+        ):
+            with self.subTest(argv=argv):
+                split, legacy, result = cli_families.run_prefix_details(argv)
+                self.assertTrue(legacy)
+                self.assertEqual(result, tuple(positions))
+                self.assertEqual(split, (argv[consumed_count:], argv[:consumed_count]))
+                self.assertEqual(split, cli_families.run_prefix_split(argv))
+
+    def test_tk90_extended_spellings_do_not_expand_the_old_split(self):
+        for argv, position in (
+            (["uv", "run", "-w", "demo", "pytest"], 2),
+            (["uv", "run", "-w=demo", "pytest"], 2),
+            (["uv", "run", "-wdemo", "pytest"], 2),
+            (["uv", "run", "-qwdemo", "pytest"], 2),
+            (["uv", "run", "-vqw", "demo", "pytest"], 2),
+            (["uv", "run", "-p3.14", "--with=demo", "pytest"], 3),
+            (["uv", "run", "--upgrade-group", "test", "--with=demo", "pytest"], 4),
+            (["uv", "--project", "run", "run", "-w=demo", "pytest"], 4),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIsNone(cli_families.run_prefix_split(argv))
+                self.assertEqual(
+                    cli_families.run_prefix_details(argv),
+                    ((["pytest"], argv[:-1]), False, (position,)),
+                )
+
+        for argv in (
+            ["uv", "run", "--wit=demo", "pytest"],
+            ["uv", "run", "--WITH=demo", "pytest"],
+            ["uv", "run", "-Wdemo", "pytest"],
+            ["uv", "run", "--with", "--offline"],
+            ["uv", "run", "--with"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(cli_families.run_prefix_details(argv), (None, False, ()))
+
+    def test_tk90_no_inner_command_keeps_known_dependency_positions(self):
+        for argv, positions in (
+            (["uv", "run", "--with=demo"], (2,)),
+            (["uv", "run", "--with=demo", "--unknown", "--with=other", "pytest"], (2,)),
+            (["uv", "run", "--unknown", "--with=demo", "pytest"], ()),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(cli_families.run_prefix_details(argv), (None, False, positions))
+                self.assertIsNone(cli_families.run_prefix_split(argv))
+
     def test_uv_run_anomalies_return_none(self):
         for tokens in (
             ["uv", "run", "--unknownflag", "pytest"],  # unknown flag: bail
@@ -856,6 +917,14 @@ class ActxUnwrapTests(unittest.TestCase):
 
 
 class HangPolicyCloudTests(unittest.TestCase):
+    def test_all_family_prefixes_have_a_never_wrap_reason(self):
+        for head, family in cli_families.FAMILIES.items():
+            for prefix, reason in family["stream_specs"].items():
+                with self.subTest(head=head, prefix=prefix):
+                    argv = [head, *prefix]
+                    self.assertEqual(hang_policy.never_wrap_reason(argv), reason)
+                    self.assertEqual(hang_policy.classify(argv), "never_wrap")
+
     def test_stream_specs_never_wrap(self):
         cases = (
             ["railway", "logs", "-f"],

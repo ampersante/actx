@@ -204,8 +204,6 @@ class InitTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as home:
                     p = self.run_actx(["init", "--agent", agent], home)
                     self.assertEqual(p.returncode, 0, p.stderr)
-                    p = self.run_actx(["init", "--agent", agent], home)
-                    self.assertEqual(p.returncode, 0, p.stderr)
 
                     if agent == "grok":
                         path = os.path.join(home, ".grok", "rules", "actx.md")
@@ -220,7 +218,14 @@ class InitTests(unittest.TestCase):
                             "global_rules.md",
                         )
                     with open(path, encoding="utf-8") as handle:
+                        original = handle.read()
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write("Other rules\n\n" + original)
+                    p = self.run_actx(["init", "--agent", agent], home)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    with open(path, encoding="utf-8") as handle:
                         content = handle.read()
+                    self.assertEqual(content.count("Other rules"), 1)
                     self.assertIn(INSTRUCTION_SECTION, content)
                     self.assertEqual(content.count("## Output compression (actx)"), 1)
 
@@ -228,6 +233,7 @@ class InitTests(unittest.TestCase):
                     self.assertEqual(p.returncode, 0, p.stderr)
                     with open(path, encoding="utf-8") as handle:
                         content = handle.read()
+                    self.assertEqual(content.strip(), "Other rules")
                     self.assertNotIn("## Output compression (actx)", content)
 
     def test_tier2_replaces_stale_section(self):

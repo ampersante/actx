@@ -27,9 +27,9 @@ def gemini_input(tool_name, args):
 
 
 class HookRewriteProbeTests(unittest.TestCase):
-    def run_hook(self, stdin_text):
+    def run_hook(self, stdin_text, *args):
         return subprocess.run(
-            [ACTX, "hook"],
+            [ACTX, "hook", *args],
             input=stdin_text,
             capture_output=True,
             text=True,
@@ -208,6 +208,132 @@ class HookRewriteProbeTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assert_not_auto_allowed(command)
+
+    def assert_client_deferral(self, command):
+        p = self.run_hook(hook_input("Bash", {"command": command}))
+        self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)
+        p = self.run_hook(gemini_input("run_command", {"CommandLine": command}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {
+            "decision": "ask",
+            "reason": "actx: command outside actx policy — deferred to user confirmation",
+        })
+
+    def test_tk92_cargo_explicit_artifact_directory_defers_in_both_schemas(self):
+        for command in (
+            "cargo test --target-dir 'build artifacts'",
+            "cargo +stable check --target-dir=artifacts",
+            "cargo build --target-dir=artifacts",
+            "uv run --offline -- cargo check --target-dir=artifacts",
+            "cargo test -- --target-dir=artifacts",
+        ):
+            with self.subTest(command=command):
+                self.assert_client_deferral(command)
+
+    def test_tk92_cargo_ordinary_builds_rewrite_in_both_schemas(self):
+        for command in (
+            "cargo test",
+            "cargo check",
+            "cargo build",
+            "cargo check --target aarch64-apple-darwin",
+        ):
+            with self.subTest(command=command):
+                self.assert_allow_rewritten(command)
+
+    def test_tk92_other_write_destinations_still_defer_in_both_schemas(self):
+        for command in (
+            "dbt ls --target-path=artifacts",
+            "xcodebuild -list -derivedDataPath artifacts",
+            "xcodebuild -list -resultBundlePath artifacts",
+            "jest --cacheDirectory=artifacts",
+            "vitest run --cache.dir=artifacts",
+            "vitest run --coverage.reportsDirectory=artifacts",
+            "sort -T artifacts input",
+            "swiftlint lint --cache-path artifacts",
+            "helm template chart --dependency-update",
+            "helm template chart --output-dir artifacts",
+        ):
+            with self.subTest(command=command):
+                self.assert_client_deferral(command)
+
+    def test_tk85_proven_log_and_watch_streams_defer_in_both_schemas(self):
+        for command in (
+            "docker logs -f box",
+            "docker logs --follow compose",
+            "docker compose logs -f up",
+            "uv run --offline -- docker compose logs --follow web",
+            "kubectl get pods -w",
+            "kubectl --watch get pods -nlogs",
+            "kubectl get pods secret -w",
+            "kubectl get pods logs -w",
+            "kubectl get pods --namespace=secret -w",
+            "kubectl events --watch",
+            "uv run --find-links logs -- kubectl logs -f pod/web",
+            "kubectl logs -f=true pod/web",
+        ):
+            with self.subTest(command=command):
+                self.assert_client_deferral(command)
+
+    def test_tk85_finite_and_protected_neighbors_keep_their_route(self):
+        for command in (
+            "docker logs box",
+            "docker logs --since=-f box",
+            "docker compose logs --since=-f web",
+            "uv run -- docker compose logs web",
+            "kubectl get pods",
+            "kubectl get pods -o=-w",
+            "kubectl logs -f=false pod/web",
+            "kubectl logs --tail=-1 pod/web",
+            "kubectl get secrets -w",
+            "kubectl get secrets/probe -w",
+            "kubectl get configmaps,services -w",
+            "kubectl get ConfigMap.v1/probe -w",
+            "uv run -- kubectl get cm -w",
+            "kubectl get -fstack.yml -w",
+            "kubectl get pods --filename=stack.yml -w",
+            "xcodebuild -list",
+        ):
+            with self.subTest(command=command):
+                self.assert_allow_rewritten(command)
+
+    def test_tk85_does_not_expand_rewrite_grammar(self):
+        for command in (
+            "docker compose -f stack.yml logs",
+            "docker compose -f stack.yml logs -f web",
+            "docker compose -f logs logs -f web",
+            "docker compose --file=stack.yml logs --follow web",
+            "docker logs -- -f",
+            "kubectl get pods -- -w",
+            "uv run --unknown -- docker logs -f box",
+            "./uv run -- docker logs -f box",
+        ):
+            with self.subTest(command=command):
+                self.assert_client_deferral(command)
+
+    def test_tk85_dsh_leaves_both_stream_and_finite_input_untouched(self):
+        for command in ("docker logs -f box", "docker logs box"):
+            with self.subTest(command=command):
+                p = self.run_hook(hook_input("Bash", {"command": command}),
+                                  "--agent", "dsh")
+                self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)
+
+    def test_tk85_gate_decisions_win(self):
+        cases = (
+            ("kubectl get pods -w --kubeconfig kubeconfig", "deny", "deny"),
+            ("kubectl get pods -w; kubectl delete pod probe", "ask", "deny"),
+        )
+        for command, native, agy in cases:
+            with self.subTest(command=command):
+                p = self.run_hook(hook_input("Bash", {"command": command}))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                output = json.loads(p.stdout)["hookSpecificOutput"]
+                self.assertEqual(output["permissionDecision"], native)
+                self.assertNotIn("updatedInput", output)
+                p = self.run_hook(gemini_input("run_command", {"CommandLine": command}))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                output = json.loads(p.stdout)
+                self.assertEqual(output["decision"], agy)
+                self.assertNotIn("overwrite", output)
 
 
 class InlineCodeBoundaryTests(unittest.TestCase):

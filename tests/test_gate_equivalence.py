@@ -16,10 +16,12 @@ kept its deny with the environment reason instead of the `.env` path reason).
 import json
 import os
 import unittest
+from unittest import mock
 
 from tools.hook_contract_runner import fixture_profile
 
 from actx_lib import security_gate
+from actx_lib.hook import process
 
 FIXTURE_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "fixtures", "gate_corpus.json"
@@ -209,6 +211,129 @@ class GateRuleRegressionTests(unittest.TestCase):
             ("bun run show http://fixture.invalid/demo.tgz", ("allow", None)),
             ("echo 'bun add http://fixture.invalid/demo.tgz'", ("allow", None)),
         ))
+
+
+class UvRunDependencyGateTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(fixture_profile("/home/actx-tk90"))
+        self.enterContext(mock.patch.dict(os.environ, PATH=""))
+
+    def test_tk90_package_confirmation_has_no_locked_install_exception(self):
+        for command, position in (
+            ("uv run --with demo pytest", 3),
+            ("uv run --with= pytest", 3),
+            ("uv run --with '' pytest", 3),
+            ("uv run --with=--only-dev pytest", 3),
+            ("uv run --with-editable=./demo pytest", 3),
+            ("uv run --with-requirements fixture.txt -- pytest", 3),
+            ("/usr/bin/uv run --with-requirements=- pytest", 3),
+            ("uv run --with demo", 3),
+            ("uv run --with=demo --unknown --with=other pytest", 3),
+            ("uv run -vqw demo pytest", 3),
+            ("uv run --locked -w=demo pytest", 4),
+            ("uv --offline run --with=demo pytest", 4),
+            ("env uv run --no-sync --with=demo pytest", 5),
+            ("actx run uv run --with=demo pytest", 5),
+        ):
+            with self.subTest(command=command):
+                result = security_gate.evaluate_security(command)
+                self.assertEqual((result.decision, result.category), ("ask", "T5_SUPPLY_CHAIN"))
+                (item,) = result.confirmations
+                self.assertEqual(item.operation, (("character", 1), ("argument", position)))
+                self.assertEqual(item.rule, "uv run dependencies")
+                self.assertEqual((item.facts.family, item.facts.effect, item.facts.alternative), ("F8", "protected", ()))
+
+    def test_tk90_only_uv_run_dependency_options_count(self):
+        for command in (
+            "uv run pytest",
+            "uv run --with",
+            "uv run --with --with=demo pytest",
+            "uv run --wit=demo pytest",
+            "uv run --With=demo pytest",
+            "uv run --unknown --with=demo pytest",
+            "uv run --env-file=--with pytest",
+            "uv run pytest --with demo",
+            "uv run -- pytest --with=demo",
+            "uv run --with=demo --help",
+            "uv run --with=demo -hv pytest",
+            "uv run --upgrade-package=demo pytest",
+            "uv --offline run git push --force",
+            "cargo build",
+            "./gradlew build",
+        ):
+            with self.subTest(command=command):
+                result = security_gate.evaluate_security(command)
+                self.assertEqual((result.decision, result.category, result.reason), ("allow", None, None))
+
+    def test_tk90_checks_inner_and_later_operations_and_keeps_their_positions(self):
+        uv = "uv run dependencies"
+        push = "git force push"
+        for command, expect in (
+            ("uv run --with=demo -- npm install fixture", ((1, 6, "package F8"), (1, 3, uv))),
+            ("uv run -w fixture pip install example", ((1, 6, "package F8"), (1, 3, uv))),
+            ("pip install example", ((1, 2, "package F8"),)),
+            ("uv run --with=demo git push --force", ((1, 3, uv), (1, None, push))),
+            ("uv run --with=demo pytest; git push --force", ((1, 3, uv), (28, None, push))),
+            ("git push --force; uv run --with=demo pytest", ((1, None, push), (19, 3, uv))),
+            ("uv run --with=x uv run --with=y pytest", ((1, 3, uv), (1, 6, uv))),
+            ("uv run --with=y uv run --with=x pytest", ((1, 3, uv), (1, 6, uv))),
+            ("uv --offline run uv run --with=demo pytest", ((1, 6, uv),)),
+            ("uv run --with=demo uv --offline run git push --force", ((1, 3, uv), (1, None, push))),
+            ("uv run --with=x --with=x pytest", ((1, 3, uv), (1, 4, uv))),
+            ("uv run --with=x pytest; uv run --with=x pytest", ((1, 3, uv), (25, 3, uv))),
+        ):
+            with self.subTest(command=command):
+                result = security_gate.evaluate_security(command)
+                self.assertEqual(result.decision, "ask")
+                actual = tuple(
+                    (item.operation[0][1], item.operation[1][1] if len(item.operation) == 2 else None, item.rule)
+                    for item in result.confirmations
+                )
+                self.assertEqual(actual, expect)
+
+    def test_tk90_keeps_path_denials(self):
+        for command in (
+            "uv run --with-requirements .env pytest",
+            "uv run --with-requirements=.env pytest",
+            "uv run -wfixture -- cat .env",
+            "uv run --with=demo pytest; cat .env",
+            "cat .env; uv run --with=demo pytest",
+        ):
+            with self.subTest(command=command):
+                result = security_gate.evaluate_security(command)
+                self.assertEqual((result.decision, result.category), ("deny", "T1_CREDENTIAL_ACCESS"))
+
+    def assert_hook_reasons(self, command, *expected):
+        claude = process(json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}))
+        agy = process(json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": command}}}))
+        self.assertEqual(claude["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertNotIn("updatedInput", claude["hookSpecificOutput"])
+        self.assertEqual(agy["decision"], "deny")
+        for reason in (claude["hookSpecificOutput"]["permissionDecisionReason"], agy["reason"]):
+            for fragment in expected:
+                self.assertIn(fragment, reason)
+            self.assertNotIn("Safe alternative", reason)
+
+    def test_tk90_both_hook_schemas_carry_all_reasons(self):
+        dependency = "[T5_SUPPLY_CHAIN] at character 1, argument 3"
+        self.assert_hook_reasons("uv run --with demo git push --force", dependency,
+                                 "[T6_HIGH_RISK_GIT] at character 1")
+        self.assert_hook_reasons("uv run -w fixture pip install example", dependency,
+                                 "[T5_SUPPLY_CHAIN] at character 1, argument 6")
+        child = r"find . -exec pip install example \;"
+        for prefix in ("", "uv run -w fixture "):
+            checks = security_gate.evaluate_security(prefix + child).confirmations
+            self.assertEqual(checks[0].operation,
+                             (("character", 1), ("find argument", 3), ("argument", 2)))
+        self.assert_hook_reasons("uv run -w fixture " + child, dependency,
+                                 "find argument 3, argument 2")
+
+    def test_tk93_both_hook_schemas_identify_each_mongosh_operation(self):
+        script = "--file fixture.js"
+        inline = "--eval 'db.fixture.insertOne({})'"
+        for args in (f"{script} {inline}", f"{inline} {script}"):
+            self.assert_hook_reasons("mongosh " + args, "argument 2", "argument 4",
+                                     "JavaScript file", "--eval")
 
 
 if __name__ == "__main__":

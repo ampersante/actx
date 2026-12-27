@@ -7,13 +7,17 @@ mutations and the `=`-spelling table match) - see tools/ast_identity_check.py
 and ALLOWED_CHANGED_DEFS there.
 """
 
+import getopt
 import os
 import re
 import shlex
 
 from actx_lib import cli_families
 
-from .common import SecurityDecision, _confirmed_asks, _record_ask, _unwrap_tokens
+from .common import (
+    ConfirmationFacts, SecurityDecision, _confirmed_asks, _literal_operation,
+    _operation_tokens, _record_ask, _unwrap_tokens,
+)
 from .t5_supply import _first_positional
 from .t6_git import _check_high_risk_git
 from .t6_sql import _check_sql
@@ -104,40 +108,55 @@ def _cargo_publish_dry_run(words: list[str] | None) -> bool:
     return dry_run
 
 
-def _check_high_risk_cargo(command: str, raw_tokens: list[str], words: list[str] | None = None) -> SecurityDecision | None:
+def _cargo_install_list(words: list[str] | None) -> bool:
+    """List at the default install root. Cargo may initialize tracking files there."""
+    if not words or words[0] != "cargo":
+        return False
+    i = 1
+    while i < len(words) and words[i] in _CARGO_GATE_1ARG_FLAGS:
+        i += 1
+    if i == len(words) or words[i] != "install":
+        return False
+    args = words[i + 1:]
+    if args[-1:] == ["--"]:
+        args = args[:-1]
+    listed = False
+    for token in args:
+        if token == "--list":
+            listed = True
+        elif token not in _CARGO_GATE_1ARG_FLAGS:
+            return False
+    return listed
+
+
+def _check_high_risk_cargo(command: str, raw_tokens: list[str], words: list[str] | None = None,
+                           *, literal_argv=None) -> SecurityDecision | None:
     subcmd, sub_args = _parse_cargo_subcommand(raw_tokens)
     if subcmd is None:
         return None
 
     if subcmd == "clean":
-        return SecurityDecision(
-            decision="ask",
-            reason="Executing cargo clean deletes build artifacts and caches, requiring human confirmation",
-            category="T6_HIGH_RISK_CARGO",
+        return _t6_ask(
+            "cargo", "Executing cargo clean deletes build artifacts and caches, requiring human confirmation",
+            "F12",
         )
     if subcmd == "publish" and _cargo_publish_dry_run(words):
         return None
     if subcmd in _CARGO_REGISTRY_MUTATE:
-        return SecurityDecision(
-            decision="ask",
-            reason=f"Executing cargo {subcmd} modifies remote registry state or credentials, requiring human confirmation",
-            category="T6_HIGH_RISK_CARGO",
+        return _t6_ask(
+            "cargo", f"Executing cargo {subcmd} modifies remote registry state or credentials, requiring human confirmation",
+            "F17",
         )
-    # TK-51 (user policy 2026-09-05): ANY cargo install asks — not just the
-    # historical --force overwrite. `cargo add` adds registry dependencies to
-    # Cargo.toml, the same install class. build/test/check merely resolve the
-    # lockfile and stay allow (primary-semantics boundary, wave-2 plan §7).
-    if subcmd == "install":
-        return SecurityDecision(
-            decision="ask",
-            reason="cargo install downloads, builds and installs crates.io binaries, requiring human confirmation",
-            category="T6_HIGH_RISK_CARGO",
+    # TK-51: installing binaries or adding registry dependencies asks.
+    # `install --list` has its own local inspection mode.
+    if subcmd == "install" and not _cargo_install_list(words):
+        return _t6_ask(
+            "cargo", "cargo install downloads, builds and installs crates.io binaries, requiring human confirmation",
+            "F9",
         )
     if subcmd == "add":
-        return SecurityDecision(
-            decision="ask",
-            reason="cargo add adds registry dependencies to Cargo.toml, requiring human confirmation",
-            category="T6_HIGH_RISK_CARGO",
+        return _t6_ask(
+            "cargo", "cargo add adds registry dependencies to Cargo.toml, requiring human confirmation", "F8",
         )
 
     return None
@@ -150,7 +169,7 @@ def _check_high_risk_cargo(command: str, raw_tokens: list[str], words: list[str]
 _SWIFTFORMAT_READONLY_FLAGS = ("--lint", "--dryrun", "--dry-run", "--version", "--help")
 
 
-def _check_swiftformat(command: str, raw_tokens: list[str]) -> SecurityDecision | None:
+def _check_swiftformat(command: str, raw_tokens: list[str], *, literal_argv=None) -> SecurityDecision | None:
     """Bare `swiftformat` (or with paths/flags but no lint/dry mode) rewrites
     Swift source files in place - a mutator. The absence of a lint/dry flag
     is not expressible in the T6 verb table, hence this dedicated check in
@@ -160,10 +179,9 @@ def _check_swiftformat(command: str, raw_tokens: list[str]) -> SecurityDecision 
         return None
     if any(tok in _SWIFTFORMAT_READONLY_FLAGS for tok in tokens[1:]):
         return None
-    return SecurityDecision(
-        decision="ask",
-        reason="Bare swiftformat rewrites Swift files in place, requiring human confirmation",
-        category="T6_HIGH_RISK_SWIFTFORMAT",
+    return _t6_ask(
+        "swiftformat", "Bare swiftformat rewrites Swift files in place, requiring human confirmation",
+        "F13", effect="bounded" if literal_argv in {("swiftformat",), ("swiftformat", ".")} else "protected",
     )
 
 
@@ -174,7 +192,7 @@ def _check_swiftformat(command: str, raw_tokens: list[str]) -> SecurityDecision 
 _NPM_REGISTRY_MUTATE = frozenset({"owner", "access", "org", "team"})
 
 
-def _check_high_risk_npm(command: str, raw_tokens: list[str]) -> SecurityDecision | None:
+def _check_high_risk_npm(command: str, raw_tokens: list[str], *, literal_argv=None) -> SecurityDecision | None:
     """T6 registry-mutation gate for npm, precedent ``_check_high_risk_cargo``.
 
     `npm publish` uploads to the public registry; `owner`/`access`/`org`/
@@ -194,16 +212,12 @@ def _check_high_risk_npm(command: str, raw_tokens: list[str]) -> SecurityDecisio
     if verb == "publish":
         if "--dry-run" in tokens[vi + 1:]:
             return None
-        return SecurityDecision(
-            decision="ask",
-            reason="npm publish uploads a package to the public registry, requiring human confirmation",
-            category="T6_HIGH_RISK_NPM",
+        return _t6_ask(
+            "npm", "npm publish uploads a package to the public registry, requiring human confirmation", "F17",
         )
     if verb in _NPM_REGISTRY_MUTATE:
-        return SecurityDecision(
-            decision="ask",
-            reason=f"npm {verb} mutates registry ownership or access metadata, requiring human confirmation",
-            category="T6_HIGH_RISK_NPM",
+        return _t6_ask(
+            "npm", f"npm {verb} mutates registry ownership or access metadata, requiring human confirmation", "F17",
         )
     return None
 
@@ -226,9 +240,8 @@ def _check_high_risk_npm(command: str, raw_tokens: list[str]) -> SecurityDecisio
 # `--prod=false` as prod; bq's dry-run literal is handled by its
 # predicate), so every `=`-spelling counts as the flag being present
 # (safe side).
-# Known false positive (accepted, ask-tier): an argument value equal to a
-# spec verb (e.g. namespace "delete" in `kubectl -n delete get pods`)
-# triggers an ask; rare, and the human resolves it.
+# Where a literal invocation provides argument roles (see below), actual
+# tool actions and value operands are distinguished before table matching.
 #
 # Cloud/infra family specs are generated from the declarative cli_families
 # table (TK-39): the 6 pre-existing cloud entries live there byte-identically;
@@ -265,9 +278,73 @@ for _head, _spec in cli_families.FAMILIES.items():
     T6_ASK_TABLE.setdefault(_head, _spec["ask_specs"])
 del _head, _spec
 
-# TK-70: an alias for the gate-table lookup only (`fly deploy` asks as
-# flyctl). The rewriter has no `fly` family, so its behaviour is unchanged.
-_T6_HEAD_ALIASES = {"fly": "flyctl"}
+# Gate-only aliases preserve the existing effect category and hook explanation.
+_T6_HEAD_ALIASES = {"fly": "flyctl", "wget2": "wget"}
+
+# These commands use the first operand as their verb. A later verb-like
+# argument is often a package name, release, or configuration value.
+_EXTERNAL_EFFECT_VERBS = {
+    "twine": {"register": "register"},
+    "firebase": {"functions:secrets:destroy": "functions:secrets:destroy"},
+    "helm": {"delete": "uninstall", "del": "uninstall", "un": "uninstall"},
+    "bq": {"mk": "mk", "load": "load"},
+}
+_EXTERNAL_GLOBAL_VALUES = {
+    "firebase": frozenset({"-P", "--project", "-c", "--config", "--token", "--account"}),
+    "helm": frozenset({
+        "--burst-limit", "--color", "--colour", "--content-cache", "--kube-apiserver",
+        "--kube-as-group", "--kube-as-user", "--kube-ca-file", "--kube-context",
+        "--kube-tls-server-name", "--kube-token", "--kubeconfig", "-n", "--namespace",
+        "--qps", "--registry-config", "--repository-cache", "--repository-config",
+    }),
+    "bq": frozenset({
+        "--alpha", "--api", "--api_version", "--apilog", "--bigqueryrc", "--bigquery_discovery_api_key",
+        "--ca_certificates_file", "--dataset_id", "-d", "--discovery_file", "--format",
+        "--httplib2_debuglevel", "--job_id", "-j", "--job_property", "--location",
+        "--max_rows_per_request", "--project_id", "--proxy_address", "--proxy_port",
+        "--proxy_username", "--proxy_password", "--request_reason", "--request_timeout",
+        "--trace", "--universe_domain",
+    }),
+}
+
+
+def _gem_yank(args: list[str]) -> bool:
+    # RubyGems 3.0: GemRunner removes build args, ConfigFile consumes
+    # global options, then CommandManager dispatches the first operand.
+    rest = iter(args[:args.index("--")] if "--" in args else args)
+    command = []
+    for token in rest:
+        if token == "--config-file":
+            next(rest, None)
+        elif not token.startswith("--config-file=") and token not in {"--backtrace", "--traceback", "--debug"}:
+            command.append(token)
+    if not command or command[0].lower() not in {"y", "ya", "yan", "yank"}:
+        return False
+    try:
+        options, _ = getopt.gnu_getopt(command[1:], "v:k:hVq", (
+            "version=", "platform=", "host=", "key=", "otp=", "help", "verbose",
+            "no-verbose", "quiet", "silent", "backtrace", "debug", "norc",
+        ))
+    except getopt.GetoptError:
+        return True
+    return not any(name in {"-h", "--help"} for name, _ in options)
+
+
+def _external_effect_verb(head: str, args: list[str]) -> str | None:
+    if args and args[0] in {"-h", "--help"}:
+        return None
+    index = _first_positional(args, start=0, value_options=_EXTERNAL_GLOBAL_VALUES.get(head, ()))
+    if index is None or args[index] not in _EXTERNAL_EFFECT_VERBS[head]:
+        return None
+    verb = _EXTERNAL_EFFECT_VERBS[head][args[index]]
+    # Only treat an unambiguous option as help. After -- it is an
+    # operand, and immediately after a flag it may be that flag's value.
+    for i in range(index + 1, len(args)):
+        if args[i] == "--":
+            break
+        if args[i] in {"--help", "-h"} and not args[i - 1].startswith("-"):
+            return None
+    return verb
 
 
 def _t6_table_token(token: str) -> str:
@@ -279,17 +356,118 @@ def _t6_table_token(token: str) -> str:
     return token
 
 
+def _pflag_option(args, index, values, booleans):
+    """A proven Docker/Cobra option, with its argv width."""
+    token = args[index]
+    if token.startswith("--"):
+        name, equals, _ = token.partition("=")
+        if name in booleans or (name in values and equals):
+            return name, 1
+        if name not in values:
+            return None
+    else:
+        for offset, letter in enumerate(token[1:], start=2):
+            name = "-" + letter
+            tail = token[offset:]
+            if name in values:
+                if tail:
+                    return name, 1
+                break
+            if name not in booleans:
+                return None
+            if not tail or tail.startswith("="):
+                return name, 1
+        else:
+            return None
+    if index + 1 < len(args) and not args[index + 1].startswith("-"):
+        return name, 2
+    return None
+
+
+def _docker_logs_path(args):
+    # Docker documents `container logs` as the same command as `logs`.
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        option = _pflag_option(args, i, cli_families.DOCKER_GLOBAL_VALUE_FLAGS, cli_families.DOCKER_GLOBAL_BOOL_FLAGS)
+        if option is None:
+            return False
+        i += option[1]
+    return args[i:i + 1] == ["logs"] or args[i:i + 2] == ["container", "logs"]
+
+
+def _kubectl_get_namespace_values(args):
+    kubectl = cli_families.FAMILIES["kubectl"]
+    value_positions = set()
+    has_get = False
+    i = 0
+    while i < len(args):
+        if args[i].startswith("-"):
+            option = _pflag_option(args, i, kubectl["value_flags"], kubectl["global_flags"])
+            if option is None:
+                break
+            name, width = option
+            if width == 2 and name in {"-n", "--namespace"}:
+                value_positions.add(i + 1)
+            i += width
+            continue
+        if not has_get and args[i] != "get":
+            break
+        has_get = True
+        i += 1
+    return value_positions if has_get else None
+
+
+def _xcodebuild_settings_query(args):
+    """Apple's settings query with literal selection options and no actions."""
+    display = False
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "-showBuildSettings":
+            display = True
+        elif token in {"-project", "-workspace", "-scheme", "-destination", "-configuration"}:
+            if i + 1 == len(args) or args[i + 1].startswith("-"):
+                return False
+            i += 1
+        elif token not in {"-json", "-quiet", "-verbose"}:
+            return False
+        i += 1
+    return display
+
+
+def _tool_action_args(head, args, operation):
+    if not operation or operation[0] != head:
+        return args
+    literal_args = operation[1:]
+    if not literal_args or args[:len(literal_args)] != literal_args:
+        return args
+    if head == "docker" and _docker_logs_path(literal_args):
+        return ()
+    if head == "kubectl":
+        namespace_values = _kubectl_get_namespace_values(literal_args)
+        if namespace_values:
+            return [token for i, token in enumerate(args) if i not in namespace_values]
+    if head == "xcodebuild" and _xcodebuild_settings_query(literal_args):
+        return ()
+    return args
+
+
 # ----------------------------------------------------------------------
 # TK-70 REQ-03: external-mutation predicates (heads whose ask condition is
 # not a fixed token subsequence, or whose parser has a semantic exception)
 # ----------------------------------------------------------------------
 
-def _t6_ask(head: str, reason: str) -> SecurityDecision:
-    return SecurityDecision(
+def _t6_ask(head: str, reason: str, family="F29", *, effect="protected", alternative=(),
+            position=(), public_reason=None) -> SecurityDecision:
+    decision = SecurityDecision(
         decision="ask",
         reason=reason,
         category="T6_HIGH_RISK_" + head.upper(),
     )
+    asks = []
+    _record_ask(asks, decision, *position, rule=head + " " + family, public_reason=public_reason,
+                facts=ConfirmationFacts(family, effect, alternative))
+    return _confirmed_asks(asks)
 
 
 # aws/az: default-ask; allow only when every operand after the service name
@@ -410,6 +588,25 @@ _WGET_DATA_LONG_FLAGS = ("--post-data", "--post-file")
 _WGET_METHOD_LONG_FLAG = "--method"
 _WGET_DATA_MIN_PREFIX = "--post"
 _WGET_METHOD_MIN_PREFIX = "--meth"
+_WGET2_DATA_LONG_FLAGS = frozenset((*_WGET_DATA_LONG_FLAGS, "--body-data", "--body-file"))
+# Wget2 src/options.c: value-taking options consume the next argv word
+# even when it starts with a dash. Preserve that binding before scanning.
+_WGET2_VALUE_SHORT_LETTERS = frozenset("ABDIOPQRTUXaeilnotw")
+_WGET2_VALUE_LONG_FLAGS = frozenset("""
+--accept --accept-regex --append-output --backups --base --bind-address --bind-interface --ca-certificate
+--ca-directory --certificate --certificate-type --chunk-size --config --connect-timeout --cookie-suffixes
+--crl-file --cut-dirs --default-http-port --default-https-port --default-page --directory-prefix
+--dns-cache-preload --dns-timeout --domains --egd-file --exclude-directories --exclude-domains --filter-mime-type
+--follow-tags --header --hpkp-file --hsts-file --hsts-preload-file --http-password --http-proxy --http-proxy-password
+--http-proxy-user --http-user --http2-request-window --https-enforce --https-proxy --ignore-tags --include-directories
+--input-encoding --input-file --level --limit-rate --load-cookies --local-encoding --local-plugin --max-redirect
+--max-threads --n --netrc-file --ocsp-file --ocsp-server --output-document --output-file --password --plugin
+--plugin-dirs --plugin-opt --prefer-family --private-key --private-key-type --progress --quota --random-file
+--read-timeout --referer --regex-type --reject --reject-regex --remote-encoding --report-speed --restrict-file-names
+--retry-on-http-error --save-content-on --save-cookies --secure-protocol --signature-extensions --start-pos
+--stats-dns --stats-ocsp --stats-server --stats-site --stats-tls --timeout --tls-session-file --tries --use-askpass
+--user --user-agent --wait
+""".split())
 
 
 def _wget_form(name: str) -> str | None:
@@ -422,23 +619,104 @@ def _wget_form(name: str) -> str | None:
     return None
 
 
-def _wget_asks(args: list[str]) -> bool:
+def _wget2_execute_asks(setting: str) -> bool:
+    key, equals, value = setting.partition("=")
+    if not equals:
+        return False
+    # Wget2's -e/--execute reads wgetrc-style keys, ignoring case and
+    # hyphen/underscore differences (set_long_option in src/options.c).
+    key = key.upper().replace("-", "").replace("_", "")
+    if key in {"BODYDATA", "BODYFILE", "POSTDATA", "POSTFILE"}:
+        return True
+    return key == "METHOD" and value.strip().upper() not in {"", "GET", "HEAD", "OPTIONS"}
+
+
+def _wget_asks(args: list[str], *, wget2: bool = False) -> bool:
+    effect = False
     i = 0
     while i < len(args):
         tok = args[i]
+        if wget2 and tok == "--":
+            break
         if tok.startswith("--"):
             name, sep, value = tok.partition("=")
-            form = _wget_form(name)
+            form = _wget_form(name) if not wget2 else None
             if form == "data":
                 return True
-            if form == "method":
-                method = value if sep else (args[i + 1] if i + 1 < len(args) else "")
-                if method.lstrip("=").strip().upper() not in ("", "GET"):
-                    return True
+            if wget2 and name in {"--help", "--version"}:
+                return False
+            if wget2 and name in _WGET2_DATA_LONG_FLAGS:
+                effect = True
                 i += 1 if sep else 2
                 continue
+            if form == "method" or (wget2 and name == _WGET_METHOD_LONG_FLAG):
+                method = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+                observe = ("", "GET", "HEAD", "OPTIONS") if wget2 else ("", "GET")
+                if method.lstrip("=").strip().upper() not in observe:
+                    if not wget2:
+                        return True
+                    effect = True
+                i += 1 if sep else 2
+                continue
+            if wget2 and name in {"--execute", "--no-execute", "--no_execute"}:
+                setting = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+                effect |= _wget2_execute_asks(setting)
+                i += 1 if sep else 2
+                continue
+            if wget2 and not sep and name in _WGET2_VALUE_LONG_FLAGS:
+                i += 2
+                continue
+        elif wget2 and tok.startswith("-"):
+            option = next((j for j in range(1, len(tok)) if tok[j] in _WGET2_VALUE_SHORT_LETTERS), None)
+            if any(ch in "hV" for ch in tok[1:option]):
+                return False
+            if option is not None:
+                inline = tok[option + 1:]
+                if tok[option] == "e":
+                    setting = inline or (args[i + 1] if i + 1 < len(args) else "")
+                    effect |= _wget2_execute_asks(setting)
+                i += 1 if inline else 2
+                continue
         i += 1
-    return False
+    return effect
+
+
+# gsutil 5.37 getopt syntax (gslib/utils/arg_helper.py, commands/cp.py,
+# commands/mv.py and commands/rsync.py). The destination is the final
+# operand, including for cp/mv -I, which takes source URLs on stdin.
+_GSUTIL_GLOBAL_SHORT = "dDvo:?h:i:u:mq"
+_GSUTIL_GLOBAL_LONG = (
+    "debug", "detailedDebug", "version", "option", "help", "header",
+    "impersonate-service-account=", "multithreaded", "quiet",
+    "testexceptiontraces", "trace-token=", "perf-trace-token=",
+)
+_GSUTIL_COPY_OPTS = "a:AcDeIL:MNnpPrRs:tUvz:Zj:J"
+_GSUTIL_RSYNC_OPTS = "a:cCdenpPriRuUx:y:j:J"
+
+
+def _gsutil_transfer_effect(args: list[str]) -> str | None:
+    try:
+        global_opts, tail = getopt.getopt(args, _GSUTIL_GLOBAL_SHORT, _GSUTIL_GLOBAL_LONG)
+        if not tail or tail[0] not in {"cp", "mv", "rsync"}:
+            return None
+        if any(opt in {"-?", "--help", "-v", "--version"} for opt, _ in global_opts):
+            return None
+        verb, *operands = tail
+        options, operands = getopt.getopt(operands, _GSUTIL_RSYNC_OPTS if verb == "rsync" else _GSUTIL_COPY_OPTS)
+    except getopt.GetoptError:
+        return None
+    flags = {opt for opt, _ in options}
+    if not operands or (len(operands) < 2 and "-I" not in flags):
+        return None
+    if verb == "rsync" and "-n" in flags:
+        return None
+    if verb == "mv" or "-M" in flags:
+        return f"gsutil {verb} removes source files or objects after copying"
+    if verb == "rsync" and "-d" in flags:
+        return "gsutil rsync -d may delete files or objects at the destination"
+    if operands[-1].startswith(("gs://", "s3://")):
+        return f"gsutil {verb} writes to a remote destination"
+    return None
 
 
 # mysql -e/--execute and mongosh --eval payloads: a mutating statement or
@@ -459,6 +737,21 @@ _MONGOSH_JS_MUTATORS = re.compile(
     r"|renameCollection|bulkWrite)\b",
     re.IGNORECASE,
 )
+# mongosh's arg-parser CLI schema: string/array options consume a value,
+# including file's -f alias. Short groups are disabled. Once a connection
+# operand is consumed, remaining positionals are script paths.
+_MONGOSH_VALUES = frozenset({
+    "--apiVersion", "--authenticationDatabase", "--authenticationMechanism", "--awsAccessKeyId",
+    "--awsIamSessionToken", "--awsSecretAccessKey", "--awsSessionToken", "--browser", "--csfleLibraryPath",
+    "--cryptSharedLibPath", "--db", "--eval", "--file", "-f", "--gssapiServiceName",
+    "--gssapiHostName", "--sspiHostnameCanonicalization", "--sspiRealmOverride", "--host",
+    "--jsContext", "--keyVaultNamespace", "--kmsURL", "--locale", "--oidcFlows", "--oidcRedirectUri",
+    "--oidcRedirectUrl", "--password", "-p", "--port", "--username", "-u", "--tlsCAFile",
+    "--tlsCertificateKeyFile", "--tlsCertificateKeyFilePassword", "--tlsCertificateSelector",
+    "--tlsCRLFile", "--tlsDisabledProtocols", "--sslCAFile", "--sslPEMKeyFile",
+    "--sslPEMKeyPassword", "--sslCertificateSelector", "--sslCRLFile", "--sslDisabledProtocols",
+})
+_MONGOSH_CONTROL_FLAGS = frozenset({"help", "version", "nodb"})
 
 
 def _mysql_eval_payload(args: list[str]) -> str | None:
@@ -478,16 +771,49 @@ def _mysql_eval_payload(args: list[str]) -> str | None:
     return None
 
 
-def _mongosh_eval_payload(args: list[str]) -> str | None:
+def _mongosh_checks(args: list[str]) -> SecurityDecision | None:
+    controls = {}
+    effects = []
+    positionals = []
     i = 0
     while i < len(args):
-        tok = args[i]
-        if tok == "--eval" or tok.startswith("--eval="):
-            if "=" in tok:
-                return tok.split("=", 1)[1]
-            return args[i + 1] if i + 1 < len(args) else ""
+        token = args[i]
+        if token == "--":
+            positionals.extend(enumerate(args[i + 1:], i + 3))
+            break
+        name, sep, value = token.partition("=")
+        control = "help" if name == "-h" else name.removeprefix("--").removeprefix("no-")
+        if name in _MONGOSH_VALUES:
+            position = i + 2
+            if not sep and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                value = args[i + 1]
+                i += 1
+            if name in {"--file", "-f"} and value:
+                effects.append((position, "file"))
+            if name == "--eval" and _MONGOSH_JS_MUTATORS.search(value):
+                effects.append((position, "eval"))
+        elif name.startswith("-") and control in _MONGOSH_CONTROL_FLAGS:
+            if not sep and args[i + 1:i + 2] in (["false"], ["true"]):
+                i += 1
+                value = args[i]
+            controls[control] = not name.startswith("--no-") and value != "false"
+        elif not token.startswith("-"):
+            positionals.append((i + 2, token))
         i += 1
-    return None
+    if controls.get("help") or controls.get("version"):
+        return None
+    for index, (position, token) in enumerate(positionals):
+        if index or controls.get("nodb") or (
+            not token.startswith(("mongodb://", "mongodb+srv://")) and token.endswith((".js", ".mongodb"))
+        ):
+            effects.append((position, "file"))
+    asks = []
+    for position, effect in sorted(effects):
+        reason = ("mongosh executes a JavaScript file and requires human confirmation" if effect == "file"
+                  else "mongosh --eval payload carries a mutating JavaScript call and requires human confirmation")
+        location = (("argument", position),) if len(effects) > 1 else ()
+        _record_ask(asks, _t6_ask("mongosh", reason, position=location))
+    return _confirmed_asks(asks)
 
 
 # Wrapper targets: make, npm run/run-script and just recipes whose name
@@ -601,7 +927,175 @@ def _bq_query_asks(args: list[str]) -> bool:
     return dry_run.strip().lower() not in _BQ_DRY_RUN_TRUE
 
 
-def _check_high_risk_tools(command: str, raw_tokens: list[str]) -> SecurityDecision | None:
+_GH_COLLABORATION = frozenset({
+    (kind, action) for kind in ("pr", "issue") for action in ("create", "comment", "edit", "close")
+})
+_GH_COLLABORATION_VALUES = {
+    "title": ("-t", "--title"), "body": ("-b", "--body"), "head": ("-H", "--head"),
+    "base": ("-B", "--base"), "repo": ("-R", "--repo"),
+}
+_RE_GH_REPOSITORY = re.compile(r"(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_RE_GH_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*")
+_RE_GH_HEAD = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9-]*:)?" + _RE_GH_BRANCH.pattern)
+_RE_GH_NUMBER = re.compile(r"[1-9][0-9]*")
+_RE_LOCAL_MANIFEST = re.compile(r"(?:\./)?(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ya?ml")
+_RE_SIMULATOR_UDID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+_TK70_INFRA_ACTIONS = frozenset({
+    ("gcloud", "deploy"), ("gcloud", "storage", "rm"), ("helm", "install"), ("helm", "upgrade"),
+    ("kubectl", "patch"), ("kubectl", "rollout", "restart"), ("kubectl", "edit"), ("kubectl", "debug"),
+    ("kubectl", "cp"), ("kubectl", "label"), ("kubectl", "annotate"), ("kubectl", "set"),
+    ("kubectl", "create"), ("kubectl", "replace"), ("kubectl", "drain"), ("terraform", "import"),
+    ("vercel", "env", "pull"), ("vercel", "env", "add"), ("wrangler", "secret", "put"),
+})
+
+
+def _gh_value(args, index, names):
+    token = args[index]
+    name, equals, value = token.partition("=")
+    if name in names:
+        if equals:
+            return value, index + 1
+        if index + 1 < len(args):
+            return args[index + 1], index + 2
+    if token.startswith(names[0]) and len(token) > len(names[0]):
+        return token[len(names[0]):], index + 1
+    return "", index
+
+
+def _gh_operation(words):
+    if not words or words[0] != "gh":
+        return (), 0, ""
+    repo, index = _gh_value(words, 1, _GH_COLLABORATION_VALUES["repo"]) if len(words) > 1 else ("", 1)
+    return words[index:index + 2], index, repo
+
+
+def _gh_add_only(words, operation, index, repo):
+    """Proof for the documented create/append forms, consuming option values first."""
+    if operation not in _GH_COLLABORATION or operation[1] not in {"create", "comment"}:
+        return False
+    kind, action = operation
+    values = {} if index == 1 else {"repo": repo}
+    index += 2
+    fields = {"body", "repo"}
+    if action == "create":
+        fields.add("title")
+    if (kind, action) == ("pr", "create"):
+        fields.update(("head", "base"))
+
+    number = None
+    other_flags = set()
+    while index < len(words):
+        token = words[index]
+        if action == "comment" and number is None and _RE_GH_NUMBER.fullmatch(token):
+            number = token
+            index += 1
+            continue
+        if (kind, action) == ("pr", "create") and token in {
+            "--draft", "-d", "--no-maintainer-edit", "--no-maintainer-edit=true",
+        }:
+            flag = "draft" if token in {"--draft", "-d"} else "no-maintainer-edit"
+            if flag in other_flags:
+                return False
+            other_flags.add(flag)
+            index += 1
+            continue
+        for field in fields:
+            value, next_index = _gh_value(words, index, _GH_COLLABORATION_VALUES[field])
+            if next_index != index:
+                if field in values:
+                    return False
+                values[field] = value
+                index = next_index
+                break
+        else:
+            return False
+
+    if "repo" in values and not _RE_GH_REPOSITORY.fullmatch(values["repo"]):
+        return False
+    if "body" not in values or (action == "comment" and (not number or not values["body"].strip())):
+        return False
+    if action == "create" and not values.get("title", "").strip():
+        return False
+    if "base" in values and not _RE_GH_BRANCH.fullmatch(values["base"]):
+        return False
+    if (kind, action) == ("pr", "create"):
+        head = values.get("head", "")
+        if not _RE_GH_HEAD.fullmatch(head) or (":" in head and "no-maintainer-edit" not in other_flags):
+            return False
+    return True
+
+
+def _bounded_kubectl_preview(words):
+    if len(words) != 5 or words[:2] != ("kubectl", "apply"):
+        return False
+    args = words[2:]
+    if args[0] == "--dry-run=server":
+        args = args[1:]
+    elif args[-1] == "--dry-run=server":
+        args = args[:-1]
+    else:
+        return False
+    return args[0] in {"-f", "--filename"} and bool(_RE_LOCAL_MANIFEST.fullmatch(args[1]))
+
+
+def _table_facts(head, spec, args, literal_argv):
+    words = tuple(literal_argv or ())
+    if head == "gh":
+        action, index, repo = _gh_operation(words)
+        if _gh_add_only(words, action, index, repo):
+            return "F20", "add-only", ()
+        if action in _GH_COLLABORATION or (not action and spec in _GH_COLLABORATION):
+            return "F20", "protected", ()
+        if spec in {("repo", "clone"), ("gist", "clone"), ("pr", "checkout"), ("repo", "set-default")}:
+            if (words[:3] == ("gh", "repo", "set-default") and len(words) == 4
+                    and _RE_GH_REPOSITORY.fullmatch(words[3])):
+                return "F19", "bounded", ()
+            return "F19", "protected", ()
+        return ("F29" if spec[0] in {"secret", "variable"} else "F21"), "protected", ()
+    if head == "docker":
+        if spec == ("push",):
+            return "F29", "protected", ()
+        docker_verbs = cli_families.effective_verbs((head, *args), cli_families.DOCKER_GLOBAL_VALUE_FLAGS)
+        first_verb = next((tok for tok in docker_verbs if tok not in cli_families.DOCKER_GLOBAL_BOOL_FLAGS), "")
+        volume_flag = any(
+            tok.partition("=")[0] == "--volumes" or (tok.startswith("-") and not tok.startswith("--") and "v" in tok)
+            for tok in args
+        )
+        return ("F16" if first_verb == "volume" or volume_flag else "F15"), "protected", ()
+
+    if head in {"flutter", "xcodebuild"} and spec == ("clean",):
+        return "F12", "bounded" if words == (head, "clean") else "protected", ()
+    if head == "pod" and spec == ("deintegrate",):
+        return "F13", "bounded" if words == ("pod", "deintegrate") else "protected", ()
+    if head == "simctl":
+        sim = words[1:] if words[:1] == ("xcrun",) else words
+        bounded = sim == ("simctl", "delete", "unavailable") or (
+            len(sim) == 3 and sim[:2] == ("simctl", "erase") and _RE_SIMULATOR_UDID.fullmatch(sim[2])
+        )
+        return "F14", "bounded" if bounded else "protected", ()
+
+    if head == "terraform" and spec == ("plan", "-out"):
+        if (len(words) == 4 and words[:3] == ("terraform", "plan", "-out")) or (
+            len(words) == 3 and words[:2] == ("terraform", "plan") and words[2].startswith("-out=")
+        ):
+            return "F18b", "protected", ("terraform", "plan")
+        return "F18b", "protected", ()
+    if head == "vercel" and spec == ("deploy", "--prod"):
+        return "F18a", "protected", ()
+    if words == ("terraform", "state", "list") or (head == "kubectl" and _bounded_kubectl_preview(words)):
+        return "F18c", "bounded", ()
+    if (head, *spec) in _TK70_INFRA_ACTIONS:
+        return "F29", "protected", ()
+    if head in {"terraform", "kubectl", "helm", "gcloud", "vercel", "netlify", "railway", "wrangler",
+                "supabase", "flyctl", "redis-cli"}:
+        if (words[:2] in {("wrangler", "deploy"), ("flyctl", "deploy"), ("fly", "deploy"), ("netlify", "deploy")}
+                or words[:3] == ("supabase", "db", "reset") or words[:3] == ("terraform", "state", "list")):
+            return "F18c", "protected", ()
+        return "F18", "protected", ()
+    return "F29", "protected", ()
+
+
+def _check_high_risk_tools(command: str, raw_tokens: list[str], *, literal_argv=None) -> SecurityDecision | None:
     tokens = _unwrap_tokens(raw_tokens)
     if not tokens:
         return None
@@ -611,7 +1105,10 @@ def _check_high_risk_tools(command: str, raw_tokens: list[str]) -> SecurityDecis
 
     specs = T6_ASK_TABLE.get(lookup)
     if specs:
-        scan_args = [_t6_table_token(tok) for tok in args]
+        action_args = args
+        if lookup in {"docker", "kubectl", "xcodebuild"}:
+            action_args = _tool_action_args(lookup, args, _literal_operation(raw_tokens, literal_argv))
+        scan_args = [_t6_table_token(tok) for tok in action_args]
         for spec in specs:
             # Ordered subsequence scan: interleaved flags/args are skipped;
             # spec tokens must match exactly and in order. A trailing "--"
@@ -624,13 +1121,32 @@ def _check_high_risk_tools(command: str, raw_tokens: list[str]) -> SecurityDecis
                     break
                 cursor += 1
             else:
-                return SecurityDecision(
-                    decision="ask",
-                    reason=f"Executing {lookup} {' '.join(spec)} requires human confirmation",
-                    category="T6_HIGH_RISK_" + lookup.upper(),
+                family, effect, alternative = _table_facts(lookup, spec, args, literal_argv)
+                public_reason = None
+                if family == "F20":
+                    action, _, _ = _gh_operation(tuple(literal_argv or ()))
+                    if action in _GH_COLLABORATION and action != spec:
+                        public_reason = f"Executing gh {' '.join(action)} requires human confirmation"
+                return _t6_ask(
+                    lookup, f"Executing {lookup} {' '.join(spec)} requires human confirmation",
+                    family, effect=effect, alternative=alternative,
+                    position=(("argument", 1),), public_reason=public_reason,
                 )
 
-    if lookup in ("aws", "az"):
+    if lookup in _EXTERNAL_EFFECT_VERBS:
+        verb = _external_effect_verb(lookup, _operation_tokens(raw_tokens)[1:])
+        if verb:
+            return _t6_ask(
+                lookup, f"Executing {lookup} {verb} requires human confirmation",
+                "F18" if lookup == "helm" else "F29",
+            )
+    if lookup == "gem" and _gem_yank(_operation_tokens(raw_tokens)[1:]):
+        return _t6_ask(lookup, "Executing gem yank requires human confirmation")
+    if lookup == "gsutil":
+        effect = _gsutil_transfer_effect(_operation_tokens(raw_tokens)[1:])
+        if effect:
+            return _t6_ask(lookup, f"{effect} and requires human confirmation")
+    elif lookup in ("aws", "az"):
         if _aws_az_mutation(lookup, args):
             return _t6_ask(
                 lookup,
@@ -643,10 +1159,12 @@ def _check_high_risk_tools(command: str, raw_tokens: list[str]) -> SecurityDecis
                 "curl request that sends data or uses a mutating method requires human confirmation",
             )
     elif lookup == "wget":
-        if _wget_asks(args):
+        wget2 = head == "wget2"
+        if _wget_asks(_operation_tokens(raw_tokens)[1:] if wget2 else args, wget2=wget2):
             return _t6_ask(
                 "wget",
-                "wget request that sends data or uses a non-GET method requires human confirmation",
+                f"{lookup} request that sends data or uses a mutating method requires human confirmation" if wget2
+                else "wget request that sends data or uses a non-GET method requires human confirmation",
             )
     elif lookup == "mysql":
         payload = _mysql_eval_payload(args)
@@ -656,12 +1174,7 @@ def _check_high_risk_tools(command: str, raw_tokens: list[str]) -> SecurityDecis
                 "mysql -e/--execute payload carries a mutating SQL statement and requires human confirmation",
             )
     elif lookup == "mongosh":
-        payload = _mongosh_eval_payload(args)
-        if payload is not None and _MONGOSH_JS_MUTATORS.search(payload):
-            return _t6_ask(
-                "mongosh",
-                "mongosh --eval payload carries a mutating JavaScript call and requires human confirmation",
-            )
+        return _mongosh_checks(_operation_tokens(raw_tokens)[1:])
     elif lookup == "make":
         if _positional_marker_asks(args):
             return _t6_ask(
@@ -743,7 +1256,8 @@ def _gradle_local_words(words: list[str] | None) -> set:
     return out
 
 
-def _check_gradlew(command: str, raw_tokens: list[str], words: list[str] | None = None) -> SecurityDecision | None:
+def _check_gradlew(command: str, raw_tokens: list[str], words: list[str] | None = None,
+                    *, literal_argv=None) -> SecurityDecision | None:
     """T6 ask for gradlew publish-class tasks (TK-55 F5), precedent
     ``_check_high_risk_cargo``.
 
@@ -786,6 +1300,7 @@ def _check_gradlew(command: str, raw_tokens: list[str], words: list[str] | None 
             _record_ask(
                 asks, decision, ("Gradle argument", idx + 1), rule="Gradle restricted task",
                 public_reason="The Gradle task mutates remote artifacts or deletes build outputs",
+                facts=ConfirmationFacts("F12" if tok.rsplit(":", 1)[-1].lower() == "clean" else "F17"),
             )
         idx += 1
     return _confirmed_asks(asks)

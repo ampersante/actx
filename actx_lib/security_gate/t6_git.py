@@ -10,7 +10,9 @@ import re
 
 from actx_lib import cli_families
 
-from .common import SecurityDecision, _confirmed_asks, _record_ask, _strip_redirection, _unwrap_tokens
+from .common import (
+    ConfirmationFacts, SecurityDecision, _confirmed_asks, _record_ask, _strip_redirection, _unwrap_tokens,
+)
 
 
 
@@ -147,12 +149,13 @@ def _has_git_exec_argv_flag(verb: str, sub_args: list[str]) -> bool:
 
 
 # TK-63 §2.4: `git clean` dry run (`git clean -h`: -n, --[no-]dry-run,
-# -d, -x, -X, -q) only lists what would be removed. Closed grammar: every
-# token is one of these or a short cluster of the letters n d x X q, and a
-# dry run is present. Anything else (-f, -e, -i, --no-dry-run, --, a
-# pathspec, an abbreviation) keeps today's verdict; no values are parsed.
+# -d, -x, -X, -q) only lists what would be removed. A literal pathspec
+# narrows the preview. Only the listed options and their short clusters
+# are admitted before `--`; any option that could consume a word or
+# change the mode keeps the ask.
 _GIT_CLEAN_DRY_RUN_TOKENS = frozenset({"-n", "--dry-run", "-d", "-x", "-X", "-q", "--quiet"})
 _RE_GIT_CLEAN_CLUSTER = re.compile(r"-[ndxXq]+")
+_GIT_PAGER_FALSE = frozenset({"", "false", "no", "off", "0"})
 
 
 # Global options taking the next word as their value; the same set the
@@ -168,9 +171,8 @@ def _git_global_prefix(words: list[str] | None) -> tuple[int, frozenset] | None:
     engine's closed grammar, as _check_high_risk_git walks today's tokens:
     a two-argument global skips its value, any other `-` word is one word,
     the first other word is the subcommand. Returns (subcommand index or
-    -1, the separate-word `-c` values `core.pager=cat` / `core.pager=`,
-    key case-insensitive), or None when `words` is None or no git
-    command."""
+    -1, the separate-word `-c` settings that explicitly disable a pager),
+    or None when `words` is None or no git command."""
     if words is None or not words or words[0] != "git":
         return None
     no_pager, i = set(), 1
@@ -179,8 +181,12 @@ def _git_global_prefix(words: list[str] | None) -> tuple[int, frozenset] | None:
         if word in _GIT_TWO_ARG_GLOBALS:
             if word == "-c" and i + 1 < len(words):
                 kv = words[i + 1]
-                key = kv.split("=", 1)[0]
-                if key.casefold() == "core.pager" and kv[len(key):] in ("=cat", "="):
+                key, equals, value = kv.partition("=")
+                key = key.casefold()
+                if equals and (
+                    (key == "core.pager" and value in {"cat", ""})
+                    or (key.startswith("pager.") and value.casefold() in _GIT_PAGER_FALSE)
+                ):
                     no_pager.add(kv)
             i += 2
             continue
@@ -199,9 +205,16 @@ def _git_clean_dry_run(words: list[str] | None) -> bool:
     if prefix is None or prefix[0] == -1 or words[prefix[0]] != "clean":
         return False
     args = words[prefix[0] + 1:]
-    if not all(t in _GIT_CLEAN_DRY_RUN_TOKENS or _RE_GIT_CLEAN_CLUSTER.fullmatch(t) for t in args):
-        return False
-    return any(t == "--dry-run" or (not t.startswith("--") and "n" in t) for t in args)
+    dry_run = False
+    for token in args:
+        if token == "--":
+            break
+        if token == "-" or not token.startswith("-"):
+            continue  # pathspec
+        if token not in _GIT_CLEAN_DRY_RUN_TOKENS and not _RE_GIT_CLEAN_CLUSTER.fullmatch(token):
+            return False
+        dry_run |= token == "--dry-run" or (not token.startswith("--") and "n" in token)
+    return dry_run
 
 
 # ----------------------------------------------------------------------
@@ -353,15 +366,57 @@ def _git_push_refspec_dst(refspec: str) -> str | None:
     return dst or None
 
 
-def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] | None = None) -> SecurityDecision | None:
+_RE_GIT_NAMED_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*")
+
+
+def _git_alternative(family, argv):
+    """Review the same target using side-effect-free Git operations."""
+    if not argv or argv[0] != "git":
+        return ()
+    args = tuple(argv[1:])
+    if family == "F1" and len(args) == 4 and args[0] == "push" and args[1] in {
+        "--force", "-f", "--force-with-lease",
+    }:
+        remote, branch = args[2:]
+        if _RE_GIT_NAMED_REF.fullmatch(remote) and _RE_GIT_NAMED_REF.fullmatch(branch):
+            return ("git", "--no-pager", "log", "--oneline", f"refs/remotes/{remote}/{branch}...refs/heads/{branch}", "--")
+    if family == "F2":
+        diff = ("git", "--no-pager", "diff", "--no-ext-diff", "--no-textconv")
+        if args == ("reset", "--hard"):
+            return (*diff, "HEAD", "--")
+        if len(args) == 3 and args[:2] == ("reset", "--hard") and _RE_GIT_NAMED_REF.fullmatch(args[2]):
+            return (*diff, args[2], "--")
+        if args in {("checkout", "."), ("checkout", "--", "."), ("restore", "."), ("restore", "--", ".")}:
+            return (*diff, "--", ".")
+    if (family == "F3" and len(args) == 2 and args[0] == "clean"
+            and re.fullmatch(r"-[dxfX]+", args[1]) and args[1].count("f") <= 1):
+        return ("git", "clean", "-n", args[1].replace("f", ""))
+    if family == "F4" and args[:1] == ("branch",) and args[1:-1] in {
+        ("-D",), ("-df",), ("-fd",), ("-d", "-f"), ("-f", "-d"), ("--delete", "--force"),
+    } and _RE_GIT_NAMED_REF.fullmatch(args[-1]):
+        return ("git", "--no-pager", "branch", "--merged", "--list", args[-1])
+    if family == "F5a" and args[:1] == ("-c",) and args[2:] in {
+        ("log",), ("log", "-1"), ("status",), ("status", "--short"), ("diff",),
+    } and args[1].partition("=")[0].lower() in {"core.pager", "pager.log", "pager.status", "pager.diff"}:
+        return ("git", "--no-pager", *args[2:])
+    if family == "F6" and len(args) == 3 and args[0] == "ls-remote" and (
+        args[1].startswith("--upload-pack=") and _RE_GIT_NAMED_REF.fullmatch(args[2])
+    ):
+        return ("git", "--no-pager", "for-each-ref", f"refs/remotes/{args[2]}/")
+    return ()
+
+
+def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] | None = None,
+                         *, literal_argv=None) -> SecurityDecision | None:
     tokens = _unwrap_tokens(raw_tokens)
     if not tokens or os.path.basename(tokens[0]) != "git":
         return None
     asks = []
 
-    def require(reason, rule, *location, public_reason=None):
+    def require(reason, rule, *location, family, public_reason=None):
         decision = SecurityDecision(decision="ask", reason=reason, category="T6_HIGH_RISK_GIT")
-        _record_ask(asks, decision, *location, rule=rule, public_reason=public_reason)
+        facts = ConfirmationFacts(family, alternative=_git_alternative(family, literal_argv))
+        _record_ask(asks, decision, *location, rule=rule, public_reason=public_reason, facts=facts)
 
     # Find the git subcommand, skipping multi-argument global flags
     subcmd = None
@@ -403,9 +458,8 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             continue
         key = kv.split("=", 1)[0]
         if tok_c == "-c" and kv in no_pager_values:
-            # TK-63: an empty or `cat` pager is git's own no-pager setting
-            # (git-config(1) core.pager) - the same as `git --no-pager`;
-            # only for a single command inside the closed grammar.
+            # git-config(1): an empty or `cat` core.pager, or a false
+            # pager.<cmd>, disables pagination for the affected command.
             continue
         if _is_git_ask_config_key(key) or (
             ("alias." in kv or "alias " in kv) and ("force" in kv or "reset" in kv or "clean" in kv or "+" in kv)
@@ -413,6 +467,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             require(
                 f"Setting git config key '{key}' can redirect git into executing an arbitrary program",
                 "git configuration", ("argument", idx_c + 1),
+                family="F5a" if key.lower() == "core.pager" or key.lower().startswith("pager.") else "F5b",
                 public_reason="Git configuration can redirect Git into executing an arbitrary program",
             )
 
@@ -429,7 +484,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
         if is_write and key and _is_git_ask_config_key(key):
             require(
                 f"Setting git config key '{key}' can redirect git into executing an arbitrary program",
-                "git configuration write",
+                "git configuration write", family="F5b",
                 public_reason="Writing Git configuration can redirect Git into executing an arbitrary program",
             )
 
@@ -439,7 +494,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
     if subcmd in _GIT_EXEC_FLAG_VERBS and _has_git_exec_argv_flag(subcmd, sub_args):
         require(
             f"git {subcmd} with an executable-program argv flag (--upload-pack/--receive-pack/--exec) requires human confirmation",
-            "Git executable program flag",
+            "Git executable program flag", family="F6",
         )
 
     # git push --force / git push -f / git push -qf / git push +ref
@@ -455,7 +510,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
                 or clean_tok.startswith("+")
                 or (clean_tok.startswith("-") and not clean_tok.startswith("--") and "f" in clean_tok)
             ):
-                require(force_reason, "git force push")
+                require(force_reason, "git force push", family="F1")
                 saw_force = True
                 break
 
@@ -469,24 +524,24 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             if clean_tok.startswith("--"):
                 form = _git_push_long_name(clean_tok)
                 if form in _GIT_PUSH_FORCE_ASK and not saw_force:
-                    require(force_reason, "git force push")
+                    require(force_reason, "git force push", family="F1")
                     saw_force = True
                 if form in _GIT_PUSH_MASS_ASK:
                     require(
                         f"git push --{form} deletes or mass-updates remote refs and requires human confirmation",
-                        "git mass ref update",
+                        "git mass ref update", family="F27",
                     )
             elif clean_tok.startswith("-") and not clean_tok.startswith("--"):
                 letters = _git_push_short_letters(clean_tok[1:])[0]
                 if "d" in letters:
                     require(
                         "Deleting remote refs with 'git push -d/--delete' requires human confirmation",
-                        "git ref deletion",
+                        "git ref deletion", family="F27",
                     )
             elif clean_tok.startswith(":"):
                 require(
                     "Deleting a remote ref via a ':dst' refspec requires human confirmation",
-                    "git ref deletion",
+                    "git ref deletion", family="F27",
                 )
 
         # A destination branch in the protected set ({main, master} union
@@ -501,12 +556,12 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             if "*" in dst:
                 require(
                     "Pushing a wildcard refspec updates several remote refs and requires human confirmation",
-                    "git wildcard refspec", ("refspec", ref_index),
+                    "git wildcard refspec", ("refspec", ref_index), family="F27",
                 )
             if dst in protected:
                 require(
                     f"Pushing to protected branch '{dst}' requires human confirmation",
-                    "git protected destination", ("refspec", ref_index),
+                    "git protected destination", ("refspec", ref_index), family="F28",
                     public_reason="Pushing to a protected branch requires human confirmation",
                 )
 
@@ -517,7 +572,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             if clean_tok == "--hard" or clean_tok.startswith("--hard="):
                 require(
                     "Hard reset discards uncommitted changes and requires human confirmation",
-                    "git hard reset",
+                    "git hard reset", family="F2",
                 )
                 break
 
@@ -530,7 +585,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             ):
                 require(
                     "Hard cleaning ignored workspace files requires human confirmation",
-                    "git hard clean",
+                    "git hard clean", family="F3",
                 )
                 break
 
@@ -545,14 +600,14 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
             ):
                 require(
                     "Force-deleting git branch requires human confirmation",
-                    "git branch deletion",
+                    "git branch deletion", family="F4",
                 )
                 break
         else:
             if ("-d" in sub_args or "--delete" in sub_args) and ("-f" in sub_args or "--force" in sub_args):
                 require(
                     "Force-deleting git branch requires human confirmation",
-                    "git branch deletion",
+                    "git branch deletion", family="F4",
                 )
 
     # git checkout . / git checkout -- . / git checkout -- * / whole tree pathspecs
@@ -560,7 +615,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
         if any(tok.strip("'\"") in (".", "*", ":(top)", ":(top)**", ":/") or tok.strip("'\"").startswith(":(top)") for tok in sub_args):
             require(
                 "Discarding local changes via 'git checkout' requires human confirmation",
-                "git checkout overwrite",
+                "git checkout overwrite", family="F2",
             )
 
     # git restore . / git restore -- . / git restore -- * / whole tree pathspecs
@@ -568,7 +623,7 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
         if any(tok.strip("'\"") in (".", "*", ":(top)", ":(top)**", ":/") or tok.strip("'\"").startswith(":(top)") for tok in sub_args):
             require(
                 "Discarding local changes via 'git restore' requires human confirmation",
-                "git restore overwrite",
+                "git restore overwrite", family="F2",
             )
 
     return _confirmed_asks(asks)
