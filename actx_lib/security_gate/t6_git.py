@@ -11,7 +11,7 @@ import re
 from actx_lib import cli_families
 
 from .common import (
-    ConfirmationFacts, SecurityDecision, _confirmed_asks, _record_ask, _strip_redirection, _unwrap_tokens,
+    ConfirmationFacts, SecurityDecision, _RE_BARE_WORD, _confirmed_asks, _record_ask, _strip_redirection, _unwrap_tokens,
 )
 
 
@@ -369,6 +369,25 @@ def _git_push_refspec_dst(refspec: str) -> str | None:
 _RE_GIT_NAMED_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*")
 
 
+def _single_branch_remote(raw_tokens, words):
+    """Prove one explicit branch update, including Git's implicit tag and submodule effects."""
+    # Literal operands alone do not prove a direct, foreground invocation.
+    if words != raw_tokens or words[:2] != ["git", "push"] or len(words) < 6:
+        return ""
+    flags = set(words[2:-2])
+    if flags not in ({"--no-follow-tags", "--recurse-submodules=no"},
+                     {"--no-follow-tags", "--no-recurse-submodules"}):
+        return ""
+    remote, refspec = words[-2:]
+    source, sep, branch = refspec.partition(":refs/heads/")
+    if not sep or not source.strip("0") or source.startswith(("+", "-")) or remote.startswith(("-", "/", ".")):
+        return ""
+    if any(not _RE_BARE_WORD.fullmatch(word) or ":" in word or ".." in word
+           for word in (remote, source, branch)):
+        return ""
+    return remote
+
+
 def _git_alternative(family, argv):
     """Review the same target using side-effect-free Git operations."""
     if not argv or argv[0] != "git":
@@ -415,7 +434,9 @@ def _check_high_risk_git(command: str, raw_tokens: list[str], words: list[str] |
 
     def require(reason, rule, *location, family, public_reason=None):
         decision = SecurityDecision(decision="ask", reason=reason, category="T6_HIGH_RISK_GIT")
-        facts = ConfirmationFacts(family, alternative=_git_alternative(family, literal_argv))
+        remote = _single_branch_remote(raw_tokens, words) if family == "F28" else ""
+        facts = ConfirmationFacts(family, "single-branch" if remote else "protected",
+                                  alternative=_git_alternative(family, literal_argv), remote=remote)
         _record_ask(asks, decision, *location, rule=rule, public_reason=public_reason, facts=facts)
 
     # Find the git subcommand, skipping multi-argument global flags

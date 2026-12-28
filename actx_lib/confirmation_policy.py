@@ -89,6 +89,26 @@ def _frozen_project(facts, cwd):
     )
 
 
+def _single_push_target(remote, cwd):
+    """Git resolves URL rewrites and pushurl overrides locally. Never expose the addresses."""
+    import shutil
+    import subprocess
+
+    if not remote or not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return False
+    git = shutil.which("git", path=os.defpath)
+    if not git:
+        return False
+    try:
+        result = subprocess.run(
+            [git, "remote", "get-url", "--push", "--all", remote], cwd=cwd,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.5,
+        )
+        return result.returncode == 0 and len(result.stdout.splitlines()) == 1 and bool(result.stdout.strip())
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def _project_executable(argv, cwd):
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         return False
@@ -159,6 +179,14 @@ def _resolve(decision, agent, cwd, reliable_ask, *, alternatives):
                 reasons.append(_reason(item, explanation))
                 continue
         elif facts is not None:
+            if facts.family == "F28" and not reliable_ask:
+                if facts.effect == "single-branch" and _single_push_target(facts.remote, cwd):
+                    continue
+                if len(confirmations) == 1:
+                    reasons.append(_reason(item, "Verify the repository, one push URL and the approved commits. "
+                                           "A single branch needs an explicit source:refs/heads/branch, "
+                                           "--no-follow-tags and --recurse-submodules=no."))
+                    continue
             if facts.family == "F7" and facts.effect in ("frozen", "immutable") and agent != "antigravity":
                 if _frozen_project(facts, cwd):
                     continue

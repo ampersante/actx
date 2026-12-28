@@ -344,6 +344,85 @@ class ConfirmationPolicyTests(unittest.TestCase):
         self.assertEqual(result.decision, "deny")
         self.assertEqual(len(result.reasons), 1)
 
+    def test_single_branch_delivery_uses_actual_push_targets(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True)
+
+        git("init", "-q", "-b", "fixture")
+        command = "git push --no-follow-tags --recurse-submodules=no team HEAD:refs/heads/main"
+        self.assertEqual(self.resolve(command).decision, "deny")
+        git("remote", "add", "team", "https://one.invalid/repo")
+        with patch("actx_lib.security_gate.t6_git._protected_branches_cache", {"stable+a"}):
+            for name in ("team/eu", "remote+ops"):
+                git("config", f"remote.{name}.url", "https://one.invalid/repo")
+                named = command.replace("team", name).replace("/main", "/stable+a")
+                self.assertEqual(evaluate_security(named).decision, "ask")
+                self.assertEqual(self.resolve(named).decision, "defer")
+        git("config", "push.followTags", "true")
+        git("config", "remote.team.push", "refs/heads/main:refs/tags/main")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "fixture")
+        for ref in ("refs/heads/main", "refs/tags/main"):
+            git("update-ref", ref, "HEAD")
+            self.assertEqual(self.resolve("git push team main").decision, "deny")
+            self.assertEqual(self.resolve(command).decision, "defer")
+            git("update-ref", "-d", ref)
+        git("config", "--add", "remote.team.url", "https://two.invalid/repo")
+        self.assertEqual(self.resolve(command).decision, "deny")
+        git("config", "--add", "remote.team.pushurl", "https://only.invalid/repo")
+        self.assertEqual(self.resolve(command).decision, "defer")
+        git("config", "--add", "remote.team.pushurl", "https://another.invalid/repo")
+        result = self.resolve(command)
+        self.assertEqual(result.decision, "deny")
+        self.assertNotIn(".invalid", repr(result))
+
+    def test_single_branch_delivery_retains_unrelated_restrictions(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        subprocess.run(["git", "remote", "add", "team", "https://one.invalid/repo"], cwd=self.project, check=True)
+        flags = "--no-follow-tags --recurse-submodules=no"
+        target = "team HEAD:refs/heads/main"
+        cmd = f"git push {flags} {target}"
+        for command in (cmd, "pwd && " + cmd, cmd + " && git status",
+                        cmd.replace(flags, "--recurse-submodules=no --no-follow-tags"),
+                        cmd.replace("--recurse-submodules=no", "--no-recurse-submodules"),
+                        cmd.replace("HEAD", "b" * 40), cmd.replace("HEAD", "refs/heads/topic")):
+            with self.subTest(command=command):
+                self.assertEqual(evaluate_security(command).decision, "ask")
+                self.assertEqual(self.resolve(command).decision, "defer")
+        for command in (
+            "git push team HEAD:main", f"git push {target}", cmd.replace("HEAD:", "+HEAD:"),
+            cmd.replace("HEAD:", ":"), cmd.replace("team ", "team topic "),
+            cmd.replace("team", "https://example.invalid/team"), cmd.replace("HEAD", "$src"),
+            cmd.replace("HEAD", "0" * 40), cmd.replace("HEAD", "topic..main"),
+            "env " + cmd, "cd elsewhere && " + cmd, cmd + " | cat", cmd + " > log",
+            f"({cmd})", f"{{ {cmd}; }}", "! " + cmd, cmd + " &", cmd + " && git status &",
+            cmd + " && git reset --hard", "git reset --hard && " + cmd, cmd + " && " + cmd,
+            cmd + " && sudo true", cmd + " && npm install example",
+            *(cmd.replace("push ", f"push {opt} ") for opt in (
+                "--force", "--force-w", "-qf", "--mirror", "--tags", "--fol", "--pru", "--delete", "-qd",
+                "--exec=other", "--receive-pack=other", "--no-verify", "--unknown", "--push-option=extra",
+            )),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.resolve(command).decision, "deny")
+
+    def test_single_branch_delivery_leaves_other_operand_roles_intact(self):
+        for command in ("docker logs rm", "kubectl -n delete get pods", "xcodebuild -scheme clean -showBuildSettings",
+                        "pip install --help", "yarn why dlx"):
+            for wrapped in (f"({command})", f"{{ {command}; }}", "! " + command, command + " &"):
+                with self.subTest(wrapped=wrapped):
+                    self.assertEqual(evaluate_security(wrapped).decision, "allow")
+
+    def test_single_branch_delivery_needs_a_successful_local_probe(self):
+        cmd = "git push --no-follow-tags --recurse-submodules=no origin HEAD:refs/heads/main"
+        for failure in (OSError(), subprocess.TimeoutExpired("git", .1),
+                        subprocess.CompletedProcess([], 1, b"private\n"),
+                        subprocess.CompletedProcess([], 0, b""), subprocess.CompletedProcess([], 0, b"\n")):
+            with patch("subprocess.run", side_effect=[failure]):
+                result = self.resolve(cmd)
+                self.assertEqual(result.decision, "deny")
+                self.assertNotIn("private", repr(result))
+
     def test_errors_and_new_families_remain_protected(self):
         for command in (
             "git push --mirror origin", "git push origin +topic", "git push origin main", "docker push fixture",

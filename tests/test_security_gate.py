@@ -3395,13 +3395,14 @@ class ShellStructureTableTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self._verdict(cmd)[0], "deny")
 
-    def test_exemption_reaches_a_sole_unit_only(self):
-        # TK-63: a sole simple command inside the closed grammar keeps its
-        # exemption through the unit; extra commands do not inherit it.
+    def test_target_proof_stays_with_its_own_operation(self):
         self.assertEqual(self._verdict('rm -rf "$HOME/proj/build"'), ("allow", None))
         self.assertEqual(self._verdict("gradlew 'assembleRelease'"), ("allow", None))
         self.assertEqual(self._verdict("rm -rf '/awk'")[0], "deny")
-        self.assertEqual(self._verdict('rm -rf "$HOME/proj/build"; echo $(ls)')[0], "deny")
+        first = 'rm -rf "$HOME/proj/build"'
+        self.assertEqual(self._verdict(first + "; echo $(ls)"), ("allow", None))
+        self.assertEqual(self._verdict(first + "; echo $(rm -rf /private/tmp)"),
+                         ("deny", "T4_DESTRUCTIVE_MUTATION"))
 
     def test_heredoc_marker_distinguishes_here_string(self):
         # TK-74 п.6(а), F6: the heredoc marker matches `<<`/`<<-` only, so a

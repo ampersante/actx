@@ -19,8 +19,8 @@ _DECISION_ALLOW = SecurityDecision(decision="allow", reason=None, category=None)
 
 
 ConfirmationFacts = namedtuple(
-    "ConfirmationFacts", ("family", "effect", "alternative", "project_files", "requirements", "executable"),
-    defaults=("protected", (), (), "", ""),
+    "ConfirmationFacts", ("family", "effect", "alternative", "project_files", "requirements", "executable", "remote"),
+    defaults=("protected", (), (), "", "", ""),
 )
 Confirmation = namedtuple("Confirmation", ["operation", "rule", "decision", "public_reason", "facts"], defaults=(None,))
 

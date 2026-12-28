@@ -3,8 +3,7 @@
 import os
 import re
 import shlex
-from bisect import bisect_left
-from collections import Counter, namedtuple
+from collections import namedtuple
 
 from actx_lib.cli_families import run_prefix_details
 
@@ -56,7 +55,6 @@ from .t7_action import (
     _is_disallowed_source_target,
 )
 
-_RE_CHUNK_SPLIT = re.compile(r";|&&|\|\||\||&|\r?\n")
 _RE_NORM_ATTACHED_REDIR = re.compile(r"(?<![0-9])([<>])")
 
 
@@ -172,7 +170,14 @@ def _evaluate_chunk(
                 or (data_fragment == "message" and check is _check_sensitive_paths)):
             continue
         try:
-            if literal_pipes and check is _check_obfuscation_and_eval:
+            if (check is _check_destructive_and_persistence and exempt is None
+                    and tokens[0] in _TARGET_COMMANDS):
+                # Unknown context cannot grant a zone exemption. A known
+                # critical target must still block even after another effect.
+                result = check(*args)
+                if result is None and (local := _closed_grammar_words(chunk)) is not None:
+                    result = check(chunk, tokens, local.words, local.globs)
+            elif literal_pipes and check is _check_obfuscation_and_eval:
                 result = check(*args, check_pipe=False)
             elif sql_argv is not None and check is _check_sql:
                 result = check(chunk, _GateTokens(sql_argv), exempt_words, literal_argv=literal_argv)
@@ -209,155 +214,64 @@ def _evaluate_chunk(
 # Main Public Entrypoint
 # ----------------------------------------------------------------------
 
-# TK-57 S6 (STEP-05, REQ-06): a semicolon that is backslash-escaped or
-# quoted is a literal shell argument, not a chunk separator - `find ...
-# -exec ... \;` must stay one chunk so its own -exec/;/+' grammar (not the
-# naive operator split) decides where each subcommand ends. _mask_literal_
-# semicolons runs a single quote/escape-aware pass over the WHOLE command
-# before any of the existing operator-detection logic sees it, replacing
-# each literal ';' with a sentinel that contains none of the characters
-# _split_into_chunks branches on (';', '&', '|', quotes, backslash); the
-# rest of the function is unchanged and only ever sees real separators.
-# _unmask_literal_semicolons restores ';' in the final chunk strings.
-_CHUNK_SEMI_SENTINEL = "\x00ACTX_SEMI\x00"
-
-
-def _mask_literal_semicolons(text: str) -> str:
-    if ";" not in text:
-        # TK-63 (perf): only ';' is ever replaced; every other char is
-        # copied as is, so a text without ';' is returned unchanged.
-        return text
-    out = []
-    i = 0
-    n = len(text)
-    in_single = False
-    in_double = False
-    while i < n:
-        ch = text[i]
-        if in_single:
-            if ch == "'":
-                in_single = False
-                out.append(ch)
-            elif ch == ";":
-                out.append(_CHUNK_SEMI_SENTINEL)
-            else:
-                out.append(ch)
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "\\", "$", "`"):
-                out.append(ch)
-                out.append(text[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-                out.append(ch)
-            elif ch == ";":
-                out.append(_CHUNK_SEMI_SENTINEL)
-            else:
-                out.append(ch)
-            i += 1
-            continue
-        # Outside quotes
-        if ch == "'":
-            in_single = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            nxt = text[i + 1]
-            if nxt == ";":
-                out.append(_CHUNK_SEMI_SENTINEL)
-            else:
-                out.append(ch)
-                out.append(nxt)
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _unmask_literal_semicolons(text: str) -> str:
-    return text.replace(_CHUNK_SEMI_SENTINEL, ";")
-
-
-_LineChunk = namedtuple("_LineChunk", "text pos end exact", defaults=(True,))
-
-
+_LineChunk = namedtuple("_LineChunk", "text pos end")
 _RE_LINE_PART = re.compile(r"[^;&|]+")
 
 
+def _operator_map(line):
+    """Mask literal operators for the span search only. Slice the original
+    line so even standalone '|' arguments and find -exec \\; survive intact.
+    """
+    quote = None
+    escaped = False
+    chars = list(line)
+    for index, char in enumerate(line):
+        if char in ";&|" and (quote or escaped):
+            chars[index] = " "
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+    if quote or escaped:
+        # Preserve SQL and find -exec semicolons even on an incomplete
+        # line. Keep the legacy broad scan of possible pipes and jobs.
+        for index, char in enumerate(line):
+            if char in "|&":
+                chars[index] = char
+    return "".join(chars)
+
+
 def _line_chunks(command: str) -> list[_LineChunk]:
-    """The legacy line-based checks, with exact spans where splitting preserves them."""
-    masked = (
-        _mask_literal_semicolons(command)
-        if ";" in command and any(c in command for c in ("'", '"', "\\"))
-        else command
-    )
-    lines = masked.splitlines(keepends=True)
-    if len(lines) == 1 and not any(op in masked for op in (";", "|", "&")):
-        return [_LineChunk(_unmask_literal_semicolons(masked), 0, len(command))]
+    """Independent line-based checks, even when the structural parser fails."""
+    lines = command.splitlines(keepends=True)
+    if len(lines) == 1 and not any(op in command for op in ";&|"):
+        return [_LineChunk(command, 0, len(command))]
 
     chunks = []
     offset = 0
-    original = lines if masked is command else command.splitlines(keepends=True)
-    for line, raw in zip(lines, original, strict=True):
-        line_pos = offset
+    for raw in lines:
+        line_pos = offset + len(raw) - len(raw.lstrip())
         offset += len(raw)
-        exact = line == raw
-        if exact:
-            line_pos += len(line) - len(line.lstrip())
-        line = line.strip()
+        line = raw.strip()
         if not line:
             continue
-        if not any(op in line for op in (";", "|", "&")):
-            chunks.append(_LineChunk(_unmask_literal_semicolons(line), line_pos, offset, exact))
+        if not any(op in line for op in ";&|"):
+            chunks.append(_LineChunk(line, line_pos, offset))
             continue
-        if not any(c in line for c in ("'", '"', "\\", "\x60", "$")):
-            for match in _RE_LINE_PART.finditer(line):
-                part = match.group()
-                trimmed = part.strip()
-                if trimmed:
-                    pos = line_pos + match.start() + len(part) - len(part.lstrip())
-                    end = line_pos + match.start() + len(part.rstrip())
-                    chunks.append(_LineChunk(
-                        _unmask_literal_semicolons(trimmed),
-                        pos if exact else line_pos,
-                        end if exact else offset,
-                        exact,
-                    ))
-            continue
-        try:
-            norm_line = re.sub(r"(?<![&|;'\"])([;&|]{1,2})(?![&|;'\"])", r" \1 ", line)
-            raw_tokens = shlex.split(norm_line, posix=True)
-        except ValueError:
-            for fragment in _RE_CHUNK_SPLIT.split(line):
-                chunks.append(_LineChunk(_unmask_literal_semicolons(fragment), line_pos, offset, False))
-            continue
-        curr = []
-        for tok in raw_tokens:
-            if tok in (";", "&&", "||", "|", "&"):
-                if curr:
-                    chunks.append(_LineChunk(_unmask_literal_semicolons(shlex.join(curr)), line_pos, offset, False))
-                    curr = []
-            elif tok.endswith(";") or tok.endswith("&"):
-                stripped = tok.rstrip(";&")
-                if stripped:
-                    curr.append(stripped)
-                if curr:
-                    chunks.append(_LineChunk(_unmask_literal_semicolons(shlex.join(curr)), line_pos, offset, False))
-                    curr = []
-            else:
-                curr.append(tok)
-        if curr:
-            chunks.append(_LineChunk(_unmask_literal_semicolons(shlex.join(curr)), line_pos, offset, False))
+        pattern = line
+        if any(c in line for c in ("'", '"', "\\")):
+            pattern = _operator_map(line)
+        for match in _RE_LINE_PART.finditer(pattern):
+            part = line[match.start():match.end()]
+            trimmed = part.strip()
+            if trimmed:
+                pos = line_pos + match.start() + len(part) - len(part.lstrip())
+                chunks.append(_LineChunk(trimmed, pos, pos + len(trimmed)))
     return chunks
 
 
@@ -370,9 +284,8 @@ def _split_into_chunks(command: str) -> list[str]:
 # The only expansions admitted here are a home anchor and a target's final
 # glob component. Callers must establish that surrounding operations leave
 # their meaning intact.
-_EXEMPTION_HEADS = frozenset({
-    "rm", "find", "chmod", "chown", "chgrp", "cargo", "git", "pg_restore",
-})
+_TARGET_COMMANDS = frozenset({"rm", "find", "chmod", "chown", "chgrp"})
+_EXEMPTION_HEADS = _TARGET_COMMANDS | {"cargo", "git", "pg_restore"}
 _RE_DOUBLE_QUOTED_BODY = re.compile(r"[A-Za-z0-9._+@%,=:/ -]*")
 _RE_SINGLE_QUOTED_BODY = re.compile(r"[A-Za-z0-9._+@%,=:/ *?\[\]-]*")
 # Exact whole bare words outside the charset: find's placeholder, its
@@ -432,7 +345,7 @@ def _glob_target_indices(words: list[str]) -> set:
             out.add(i)
             i += 1
         return out
-    if head not in ("rm", "chmod", "chown", "chgrp"):
+    if head not in _TARGET_COMMANDS:
         return set()
     operands, end_of_options = [], False
     for i in range(1, len(words)):
@@ -510,11 +423,34 @@ _CHAIN_SEPARATORS = frozenset({"&&", "||", ";", "\n", "|", "|&"})
 _PIPE_SEPARATORS = frozenset({"|", "|&"})
 
 
-def _flat_operations(command, chunks, parsed):
-    """Source operations of a complete flat chain."""
-    if parsed is None:
-        if not all(chunk.exact for chunk in chunks):
+def _comment_separator(gap, left, right):
+    """Check a parser-confirmed separator across a literal line comment.
+    The line pass still judges the full text, including the comment.
+    """
+    # The structural parser already established which text is between
+    # units. Only blanks and comment lines may follow the separator.
+    before, _, rest = gap.partition("#")
+    lines = rest.split("\n")
+    if len(lines) < 2 or any(line.strip() and not line.lstrip().startswith("#") for line in lines[1:]):
+        return None
+    operator = before.strip(" \t\n") or "\n"
+    if operator != right.sep_before:
+        return None
+    # A neutral prefix can carry proof forward. Check its second reading
+    # too, including any additional arguments on the same physical line.
+    if _neutral_operation("", left.words):
+        if any(_bare_word(word) != (word, False) for line in lines for word in line.lstrip("# \t").split()):
             return None
+        if not before.strip(" \t") and not _neutral_operation("", left.words, ("#", *lines[0].split())):
+            return None
+    return operator
+
+
+def _flat_operations(command, chunks, parsed):
+    """Require a complete chain for link checks. For parsed argument proofs
+    retain completed lists before a more complex independent list.
+    """
+    if parsed is None:
         positions = []
         for chunk in chunks:
             raw = command[chunk.pos:chunk.end]
@@ -522,18 +458,17 @@ def _flat_operations(command, chunks, parsed):
             end = chunk.pos + len(raw.rstrip(" \t\n\r"))
             positions.append((start, end))
     else:
-        if parsed.nested or parsed.function_names or parsed.heredocs:
+        # Alternatives share the primary unit's span. They affect proof of
+        # that pipeline, not the list separators of earlier operations.
+        if any(u.end is None for u in parsed.units):
             return None
-        if any(u.end is None or u.redirections or u.dyn_head or u.variant_of is not None for u in parsed.units):
-            return None
-        positions = [(unit.pos, unit.end) for unit in parsed.units]
+        primary = [unit for unit in parsed.units if unit.variant_of is None]
+        positions = [(unit.pos, unit.end) for unit in primary]
     if not positions or command[:positions[0][0]].strip(" \t\n"):
         return None
-    # A single list terminator has no effect of its own. Reject background
-    # execution, incomplete operators and ambiguous trailing syntax.
-    if not re.fullmatch(r"[ \t]*;?[ \t\n]*", command[positions[-1][1]:]):
-        return None
-
+    # Only a list terminator closes the whole AND-OR group. In particular
+    # a trailing '&' after 'a && b' also backgrounds a.
+    closed = 0
     out = []
     previous_end = None
     for start, end in positions:
@@ -541,15 +476,24 @@ def _flat_operations(command, chunks, parsed):
             separator = None
         else:
             gap = command[previous_end:start]
+            if parsed is not None and gap.lstrip(" \t").startswith((";", "\n")):
+                closed = len(out)
             separator = gap.strip(" \t\n\r") or ("\n" if "\n" in gap else "")
+            if parsed is not None and "#" in gap:
+                separator = _comment_separator(gap, primary[len(out) - 1], primary[len(out)])
             if separator not in _CHAIN_SEPARATORS:
-                return None
+                return out[:closed] or None
         out.append((start, end, separator))
         previous_end = end
-    return out
+    tail = command[previous_end:]
+    if re.fullmatch(r"[ \t]*;?[ \t\n]*", tail):
+        return out
+    if parsed is not None and tail.lstrip(" \t").startswith((";", "\n", "#")):
+        return out
+    return out[:closed] or None
 
 
-def _neutral_operation(raw, parsed_words=None):
+def _neutral_operation(raw, parsed_words=None, extra=()):
     """Effects of literal-argument commands that only report or exit."""
     if parsed_words is None:
         candidates = raw.split()
@@ -564,6 +508,7 @@ def _neutral_operation(raw, parsed_words=None):
                for word in parsed_words):
             return False
         words = [word.value for word in parsed_words]
+        words.extend(extra)
     if not words:
         return False
     head, *args = words
@@ -619,7 +564,7 @@ def _compound_grammar(raw, pipeline):
     argv = grammar.words
     if argv[0] == "rm":
         return grammar if not pipeline or _quiet_rm(argv) else None
-    if not pipeline and (argv[0] in ("gradlew", "./gradlew") or argv[:2] == ["git", "clean"]):
+    if not pipeline and (argv[0] in ("gradlew", "./gradlew") or argv[:2] in (["git", "clean"], ["git", "push"])):
         return grammar
     return None
 
@@ -636,12 +581,12 @@ def _compound_grammars(command, chunks, parsed, triggered, locations):
     # A sequence of bare heads has no argument roles to prove.
     if parsed is None and not any(c.isspace() for c in command):
         return {}, {}, {}
-    if parsed is None and len(chunks) == 1 and chunks[0].exact:
+    if parsed is None and len(chunks) == 1:
         return {}, {}, {chunks[0].pos: ()}
     if parsed is not None and (unit := _single_source(parsed)) is not None:
         return {}, {}, {unit.pos: unit.words}
     operations = _flat_operations(command, chunks, parsed)
-    if not operations or len(operations) < 2:
+    if not operations or (len(operations) < 2 and (parsed is None or len(parsed.units) < 2)):
         return {}, {}, {}
 
     by_chunk = {}
@@ -656,7 +601,16 @@ def _compound_grammars(command, chunks, parsed, triggered, locations):
         effects = []
         for index in range(first, last):
             start, end, _ = operations[index]
-            words = parsed.units[index].words if parsed is not None else None
+            words = None
+            if parsed is not None:
+                # Stop before the first uncertain pipeline. Up to this point
+                # each source span has exactly one reading in parsed.units.
+                unit = parsed.units[index]
+                if (unit.dyn_head or unit.redirections or unit.variant_of is not None
+                        or (index + 1 < len(parsed.units) and parsed.units[index + 1].variant_of is not None)
+                        or (parsed.nested and parsed.nested[0].pos < end)):
+                    return {}, {}, sources
+                words = unit.words
             if not pipeline:
                 sources[start if parsed is not None else chunks[index].pos] = words or ()
             if not _neutral_operation(command[start:end], words):
@@ -675,25 +629,9 @@ def _compound_grammars(command, chunks, parsed, triggered, locations):
                 by_chunk[index] = grammar
         break
     if parsed is not None and by_position:
-        # Non-exact fragments may recover rm targets only, and only
-        # when the source span contains one possible rm occurrence.
-        rm_positions = []
-        for unit in parsed.units:
-            argv = _unwrap_tokens([word.value for word in unit.words])
-            if argv and os.path.basename(argv[0]) == "rm":
-                rm_positions.append(unit.pos)
-        for index, chunk in enumerate(chunks):
-            exact = locations[index][2]
-            if exact is not None:
-                if exact in by_position:
-                    by_chunk[index] = by_position[exact]
-                continue
-            left = bisect_left(rm_positions, chunk.pos)
-            right = bisect_left(rm_positions, chunk.end)
-            if right - left == 1:
-                grammar = by_position.get(rm_positions[left])
-                if grammar is not None:
-                    by_chunk[index] = grammar
+        for index, (_, _, exact) in enumerate(locations):
+            if exact in by_position:
+                by_chunk[index] = by_position[exact]
     return by_chunk, by_position, sources
 
 
@@ -1190,7 +1128,7 @@ def _check_operation_links(command, chunks, parsed, triggered, sources):
             literal_substitutions=(
                 unit.pos in sources and effective[0] == "curl" and _plain_invocation(argv, head_index)
                 and not unit.redirections and not any(w.expands for w in unit.words)
-                and all(u.variant_of is None for u in parsed.units)
+                and not any(u.variant_of is not None and u.pos == unit.pos for u in parsed.units)
             ),
         )
         if deny:
@@ -1573,54 +1511,14 @@ def _evaluate_unparsed(command, cwd, nested, decisions, seen, *, offset=None):
 
 
 def _line_locations(command, chunks, parsed):
-    """Align legacy results to source occurrences when their spans prove the mapping."""
-    units = [] if parsed is None else [u for u in parsed.units if u.variant_of is None]
-    def matches(chunk, unit):
-        if not chunk.pos <= unit.pos < chunk.end:
-            return False
-        if _RE_PLAIN_QUOTED.sub(r"\2", chunk.text.strip()) == _RE_PLAIN_QUOTED.sub(r"\2", unit.text):
-            return True
-        if not unit.dyn_head and not unit.redirections:
-            try:
-                return shlex.split(chunk.text) == [word.value for word in unit.words]
-            except ValueError:
-                return False
-        return False
-
-    if len(units) == len(chunks) and all(matches(chunk, unit) for chunk, unit in zip(chunks, units)):
-        return [(("character", unit.pos + 1), unit.pos, unit.pos) for unit in units]
-    unit_ends = {unit.pos: unit.end for unit in units}
-    possible_prefixes = {unit.pos: unit for unit in units if unit.words and not unit.redirections}
-    uncertain_spans = Counter((chunk.pos, chunk.end) for chunk in chunks if not chunk.exact)
+    """Share argument proofs only for the very same source span."""
+    ends = {} if parsed is None else {u.pos: u.end for u in parsed.units if u.variant_of is None}
     locations = []
-    for index, chunk in enumerate(chunks, 1):
-        if chunk.exact:
-            raw = command[chunk.pos:chunk.end]
-            start = chunk.pos + len(raw) - len(raw.lstrip())
-            end = chunk.pos + len(raw.rstrip())
-            exact_unit = start if unit_ends.get(start) == end else None
-            locations.append((("character", start + 1), chunk.pos, exact_unit))
-        else:
-            # The legacy re-tokenizer can join an operator to a neighboring
-            # quoted word. The single chunk still starts with this parsed
-            # operation if their literal argv agree up to that operator.
-            # Use the coordinate for deduplication only, not as exact argv.
-            if uncertain_spans[chunk.pos, chunk.end] == 1:
-                raw = command[chunk.pos:chunk.end]
-                start = chunk.pos + len(raw) - len(raw.lstrip())
-                unit = possible_prefixes.get(start)
-                if unit is not None and unit.end < chunk.end and not unit.dyn_head:
-                    delimiter = command[unit.end:chunk.end].lstrip(" \t")[:1]
-                    if delimiter in (";", "&", "|"):
-                        argv = [word.value for word in unit.words]
-                        try:
-                            prefix = shlex.split(chunk.text)[:len(argv)]
-                        except ValueError:
-                            prefix = None
-                        if prefix == argv:
-                            locations.append((("character", start + 1), start, None))
-                            continue
-            locations.append((("operation", index), chunk.pos, None))
+    for chunk in chunks:
+        raw = command[chunk.pos:chunk.end]
+        start = chunk.pos + len(raw) - len(raw.lstrip())
+        end = chunk.pos + len(raw.rstrip())
+        locations.append((("character", start + 1), chunk.pos, start if ends.get(start) == end else None))
     return locations
 
 
@@ -1894,13 +1792,15 @@ def evaluate_security(
             operation = (location,)
             data_fragment = next((role for start, end, role in data_ranges if start <= chunk.pos < chunk.end <= end), None)
             structured_shell_body = exact_unit in shell_body_positions
-            if data_fragment or structured_shell_body:
+            provisional = (data_fragment or structured_shell_body or exact_unit in source_words
+                           or exact_unit in network_positions or index in by_chunk)
+            if provisional:
                 deferred_line_checks.append(index)
             dec = _run_chunk(
                 chunk.text.strip(), by_chunk.get(index, exempt), decisions, parsed, broad=True, done=done, dropped=dropped,
                 heredoc_memo=heredoc_memo, operation=operation, source_pos=source_pos,
                 source_words=source_words.get(exact_unit if parsed is not None else chunk.pos),
-                failures=failures if index in by_chunk else None,
+                failures=failures if provisional else None,
                 exact_network=exact_unit in network_positions, literal_pipes=literal_pipes,
                 sql_argv=sql_operations.get(exact_unit),
                 literal_argv=literal_argv if len(chunks) == 1 else None,
@@ -1936,16 +1836,15 @@ def evaluate_security(
 
         if failures:
             decisions.extend(dropped)
-            if by_position or deferred_line_checks:
-                # Structural proof was provisional. Recheck affected chunks
-                # without the occurrence-specific exemptions.
-                for index in sorted(set(by_chunk).union(deferred_line_checks)):
-                    location, _, _ = locations[index]
-                    dec = _run_chunk(
-                        chunks[index].text.strip(), exempt, decisions, broad=True, operation=(location,),
-                    )
-                    if dec:
-                        return dec
+            # Structural proof was provisional. Recheck every dependent
+            # chunk without its occurrence-specific permissions or roles.
+            for index in deferred_line_checks:
+                location, _, _ = locations[index]
+                dec = _run_chunk(
+                    chunks[index].text.strip(), exempt, decisions, broad=True, operation=(location,),
+                )
+                if dec:
+                    return dec
 
         return _confirmed_asks(decisions) or _DECISION_ALLOW
 

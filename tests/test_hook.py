@@ -1013,6 +1013,48 @@ class Tk70PushPolicyTests(unittest.TestCase):
                     "overwrite": {"CommandLine": "actx " + command},
                 })
 
+    def test_single_branch_delivery_preserves_native_permissions(self):
+        from actx_lib import hook
+
+        with tempfile.TemporaryDirectory() as cwd:
+            subprocess.run(["git", "init", "-q"], check=True, cwd=cwd)
+            subprocess.run(["git", "remote", "add", "_team", "https://one.invalid/r"], check=True, cwd=cwd)
+            command = "git push --no-follow-tags --recurse-submodules=no _team " + "a" * 40 + ":refs/heads/_stable"
+            payload = dict(tool_name="Bash", cwd=cwd, tool_input=dict(command=command))
+            with mock.patch("actx_lib.security_gate.t6_git._protected_branches_cache", {"_stable"}):
+                for agent in ("codex", "pi"):
+                    self.assertIsNone(hook.process(json.dumps(payload), agent))
+                for agent in (None, "opencode", "devin", "dsh"):
+                    result = hook.process(json.dumps(payload), agent)
+                    self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "ask")
+                self.assertEqual(hook.process(json.dumps(payload), "hermes")["action"], "approve")
+                agy = json.loads(gemini_input("run_command", {"CommandLine": command}))
+                self.assertEqual(hook.process(json.dumps(agy))["decision"], "deny")
+                self.assertEqual(hook.process(json.dumps(dict(agy, cwd=cwd))), AGY_PUSH_ASK)
+                payload["turn_id"] = "synthetic-turn"
+                self.assertIsNone(hook.process(json.dumps(payload)))
+                payload["tool_input"]["workdir"] = "/other"
+                self.assertEqual(hook.process(json.dumps(payload))["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_single_branch_delivery_does_not_share_authority(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as cwd:
+            subprocess.run(["git", "init", "-q"], check=True, cwd=cwd)
+            subprocess.run(["git", "remote", "add", "origin", "https://one.invalid/r"], check=True, cwd=cwd)
+
+            def check(index):
+                command = "git push --no-follow-tags --recurse-submodules=no origin HEAD:refs/heads/main"
+                if index % 2:
+                    command = command.replace("push ", "push --force ")
+                payload = dict(turn_id=str(index), cwd=cwd, tool_name="Bash", tool_input=dict(command=command))
+                p = self.run_hook([], stdin_text=json.dumps(payload))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] if p.stdout else None
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(check, range(4))), [None, "deny", None, "deny"])
+
     def test_dangerous_push_forms_keep_gate_verdicts(self):
         reasons = {
             "git push --tags origin feature":
